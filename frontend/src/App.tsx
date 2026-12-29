@@ -1,19 +1,19 @@
 import { useCallback, useEffect, useMemo, useState, useRef, type FormEvent, type ReactNode } from 'react';
 import {
   Activity, AlertCircle, ArrowDownRight, ArrowUpRight, Box, ChartNoAxesCombined, Check,
-  ChevronDown, CircleHelp, Cloud, Cpu, Database, Gauge, GitCompare, KeyRound, Layers3,
+  Cloud, Cpu, Database, Gauge, GitCompare, KeyRound, Layers3,
   LogOut, Menu, Play, Plus, RefreshCw, Server, ShieldCheck, Timer, Trash2, TrendingUp, User, X
 } from 'lucide-react';
 import {
-  Area, AreaChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis
+  Area, AreaChart, Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis
 } from 'recharts';
 
 /* ── Types ───────────────────────────────────────────────────────────────── */
 type AuthUser = { username: string; display_name: string; email: string; role?: string };
 type ImageItem = { id: string; image_ref: string; display_name: string; registry: string; tag: string; source: string; created_at: string; status: string };
 type Sample = { id: number; experiment_id: string | null; timestamp: string; cpu_percent: number; memory_percent: number; latency_ms: number; request_rate: number; replicas: number; scaling_event?: string | null; source: string; note?: string | null };
-type Experiment = { id: string; name: string; image_ref: string; strategy: string; workload: string; duration_seconds: number; status: string; source: string; created_at: string; completed_at?: string | null; results?: Record<string, Result> };
-type Result = { samples: number; avg_cpu_percent: number; avg_memory_percent: number; avg_latency_ms: number; p95_latency_ms: number; avg_replicas: number; max_replicas_used: number; scaling_events: number; target_latency_ms: number; source: string; evaluation_score?: number };
+type Experiment = { id: string; name: string; image_ref: string; strategy: string; workload: string; duration_seconds: number; min_replicas?: number; max_replicas?: number; target_cpu?: number; target_latency?: number; status: string; source: string; created_at: string; completed_at?: string | null; error?: string; results?: Record<string, Result> };
+type Result = { samples: number; avg_cpu_percent: number; avg_memory_percent: number; avg_latency_ms: number; p95_latency_ms: number; avg_replicas: number; max_replicas_used: number; scaling_events: number; target_cpu_percent?: number; target_latency_ms: number; measurement_duration_seconds?: number; source: string; latency_available?: boolean; workload_mode?: string; evaluation_score?: number };
 type PromSnapshot = { timestamp: string; source: string; status: string; values: Record<string, number | null>; missing_metrics: string[]; note: string };
 type Overview = { images_registered: number; experiments_total: number; experiments_running: number; samples_total: number; host_metrics: { cpu_percent: number; memory_percent: number; source: string; timestamp: string }; latest_application_sample: Sample | null; recent_scaling_events: Array<{ id: number; timestamp: string; strategy: string; previous_replicas: number; desired_replicas: number; reason: string; source: string }> };
 
@@ -54,12 +54,12 @@ function TermsModal({ onClose, onAccept }: { onClose: () => void; onAccept: () =
     <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="modal tos-modal" role="dialog" aria-modal="true">
         <div className="modal-head">
-          <div><h2>Terms of Service</h2><p>AegisCloud Platform · Last updated October 2026</p></div>
+          <div><h2>Terms of Service</h2><p>RitvexCloud Platform · Last updated October 2026</p></div>
           <button className="icon-btn" onClick={onClose}><X size={18} /></button>
         </div>
         <div className="tos-body" ref={bodyRef} onScroll={handleScroll}>
           <h3>1. Acceptance of Terms</h3>
-          <p>By accessing or using the AegisCloud platform ("Platform"), you agree to be bound by these Terms of Service. If you do not agree, do not use the Platform.</p>
+          <p>By accessing or using the RitvexCloud platform ("Platform"), you agree to be bound by these Terms of Service. If you do not agree, do not use the Platform.</p>
           <h3>2. Use of Platform</h3>
           <p>The Platform is designed exclusively for <strong>evaluation and research</strong> of auto-scaling strategies in controlled, local environments. You agree not to use the Platform to:</p>
           <ul>
@@ -71,7 +71,7 @@ function TermsModal({ onClose, onAccept }: { onClose: () => void; onAccept: () =
           <h3>3. Data & Privacy</h3>
           <p>All data collected by the Platform — including container metrics, experiment results, and user account information — is stored <strong>locally on your device</strong>. No data is transmitted to external servers. Your credentials are hashed using bcrypt and are never stored in plain text. We are not responsible for data loss caused by hardware failure or improper shutdown.</p>
           <h3>4. Intellectual Property</h3>
-          <p>All software, documentation, and assets provided with AegisCloud remain the property of the AegisCloud project contributors. You are granted a non-exclusive, non-transferable licence to use the Platform for evaluation and research purposes only.</p>
+          <p>All software, documentation, and assets provided with RitvexCloud remain the property of the RitvexCloud project contributors. You are granted a non-exclusive, non-transferable licence to use the Platform for evaluation and research purposes only.</p>
           <h3>5. Disclaimer & Limitation of Liability</h3>
           <p>The Platform is provided <strong>"as is"</strong> without warranty of any kind. The authors and contributors shall not be liable for any damages, data loss, or operational disruptions arising from the use or inability to use the Platform. Scaling recommendations provided by the advisor are heuristics only and should not be applied to production infrastructure without independent verification.</p>
           <h3>6. Changes to Terms</h3>
@@ -147,7 +147,7 @@ function AuthPage({ onAuth }: { onAuth: (user: AuthUser, token: string) => void 
       <div className="auth-card" style={{ animation: 'slide-in 0.4s ease' }}>
         <div className="auth-logo">
           <div className="auth-logo-icon"><Cloud size={26} /></div>
-          <div><b>Aegis<span>Cloud</span></b><small>CONTROL PLANE</small></div>
+          <div><b>Ritvex<span>Cloud</span></b><small>EVALUATION PLATFORM</small></div>
         </div>
         <p className="auth-tagline">Cloud-agnostic autoscaling evaluation platform</p>
         <div className="auth-tabs">
@@ -237,7 +237,7 @@ export default function App() {
 
   if (!authChecked) return (
     <div className="auth-page"><div className="auth-bg"><div className="orb orb-1" /><div className="orb orb-2" /></div>
-      <div className="auth-card"><div className="auth-logo"><div className="auth-logo-icon"><Cloud size={26} /></div><div><b>Aegis<span>Cloud</span></b></div></div>
+      <div className="auth-card"><div className="auth-logo"><div className="auth-logo-icon"><Cloud size={26} /></div><div><b>Ritvex<span>Cloud</span></b></div></div>
         <p style={{ color: '#8492a9', textAlign: 'center' }}>Loading…</p></div></div>
   );
   if (!token || !user) return <AuthPage onAuth={handleAuth} />;
@@ -269,6 +269,9 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
   const [duration, setDuration] = useState(60);
   const [targetCpu, setTargetCpu] = useState(65);
   const [targetLatency, setTargetLatency] = useState(250);
+  const [workloadPort, setWorkloadPort] = useState(80);
+  const [workloadPath, setWorkloadPath] = useState('/');
+  const [evaluationMode, setEvaluationMode] = useState<'AUTO' | 'LIVE_HTTP' | 'LIVE_MYSQL' | 'LIVE_CPU' | 'SIMULATED'>('AUTO');
   const [minReplicas, setMinReplicas] = useState(1);
   const [maxReplicas, setMaxReplicas] = useState(8);
   const [strategies, setStrategies] = useState(['CPU', 'TREND', 'LATENCY']);
@@ -306,7 +309,7 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
 
   useEffect(() => { void load(); const id = window.setInterval(() => void load(), 4000); return () => window.clearInterval(id); }, [load]);
   useEffect(() => {
-    if (page !== 'Infrastructure') return;
+    if (page !== 'Infrastructure' && page !== 'Live Telemetry') return;
     void loadInfra();
     const id = window.setInterval(() => void loadInfra(), 10000);
     return () => window.clearInterval(id);
@@ -329,8 +332,64 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
   async function discoverImages() { try { const res = await request<{ discovered: number }>('/api/v1/images/discover-docker', { method: 'POST' }); await load(); showNotice(`Discovered ${res.discovered} image reference(s) from the Docker daemon.`); } catch (e) { showNotice(e instanceof Error ? e.message : 'Docker discovery failed'); } }
   async function pullPrometheus() { try { const snap = await request<PromSnapshot>('/api/v1/prometheus/snapshot'); setPromSnapshot(snap); showNotice(snap.status === 'ok' ? 'Prometheus snapshot collected.' : `Prometheus connected; missing: ${snap.missing_metrics.join(', ') || 'none'}.`); } catch (e) { showNotice(e instanceof Error ? e.message : 'Prometheus query failed'); } }
   async function deleteImage(id: string) { try { await request(`/api/v1/images/${id}`, { method: 'DELETE' }); await load(); showNotice('Image registration removed.'); } catch (e) { showNotice(e instanceof Error ? e.message : 'Could not remove image'); } }
-  async function createExperiment(e: FormEvent) { e.preventDefault(); try { const res = await request<{ id: string; status: string }>('/api/v1/experiments', { method: 'POST', body: JSON.stringify({ name: expName, image_ref: expImage, strategies, workload, duration_seconds: duration, min_replicas: minReplicas, max_replicas: maxReplicas, target_cpu: targetCpu, target_latency: targetLatency, sample_interval_seconds: 2 }) }); setSelectedExp(res.id); setShowExpForm(false); setPage('Experiments'); await load(); showNotice(promSamples.length > 0 ? 'Evaluation started with live Prometheus data.' : 'Evaluation started with simulated workload.'); } catch (e) { showNotice(e instanceof Error ? e.message : 'Could not start evaluation'); } }
+  async function createExperiment(e: FormEvent) { e.preventDefault(); try { const res = await request<{ id: string; status: string; source: string; message: string }>('/api/v1/experiments', { method: 'POST', body: JSON.stringify({ name: expName, image_ref: expImage, strategies, workload, duration_seconds: duration, min_replicas: minReplicas, max_replicas: maxReplicas, target_cpu: targetCpu, target_latency: targetLatency, sample_interval_seconds: 2, workload_port: workloadPort, workload_path: workloadPath, evaluation_mode: evaluationMode }) }); setSelectedExp(res.id); setShowExpForm(false); setPage('Experiments'); await load(); showNotice(res.message); } catch (e) { showNotice(e instanceof Error ? e.message : 'Could not start evaluation'); } }
   function toggleStrategy(s: string) { setStrategies(prev => prev.includes(s) ? prev.filter(x => x !== s) : [...prev, s]); }
+  function selectEvaluationImage(image: string) {
+    setExpImage(image);
+    const imageName = image.split('/').pop()?.split(':')[0]?.toLowerCase() || '';
+    if (imageName === 'mysql' || imageName === 'mariadb') {
+      setEvaluationMode('AUTO'); setWorkloadPort(3306); setWorkloadPath('/');
+    } else if (imageName === 'postgres' || imageName === 'postgresql') {
+      setEvaluationMode('AUTO'); setWorkloadPort(5432); setWorkloadPath('/');
+    } else if (imageName === 'redis') {
+      setEvaluationMode('AUTO'); setWorkloadPort(6379); setWorkloadPath('/');
+    } else if (imageName === 'mongo' || imageName === 'mongodb') {
+      setEvaluationMode('AUTO'); setWorkloadPort(27017); setWorkloadPath('/');
+    } else if (imageName === 'rabbitmq') {
+      setEvaluationMode('AUTO'); setWorkloadPort(5672); setWorkloadPath('/');
+    } else if (imageName === 'elasticsearch' || imageName === 'opensearch') {
+      setEvaluationMode('AUTO'); setWorkloadPort(9200); setWorkloadPath('/');
+    } else if (imageName === 'kafka') {
+      setEvaluationMode('AUTO'); setWorkloadPort(9092); setWorkloadPath('/');
+    } else if (imageName === 'zookeeper') {
+      setEvaluationMode('AUTO'); setWorkloadPort(2181); setWorkloadPath('/');
+    } else if (imageName === 'memcached') {
+      setEvaluationMode('AUTO'); setWorkloadPort(11211); setWorkloadPath('/');
+    } else if (imageName === 'cassandra') {
+      setEvaluationMode('AUTO'); setWorkloadPort(9042); setWorkloadPath('/');
+    } else if (imageName === 'prometheus') {
+      setEvaluationMode('AUTO'); setWorkloadPort(9090); setWorkloadPath('/-/healthy');
+    } else if (imageName === 'cadvisor') {
+      setEvaluationMode('AUTO'); setWorkloadPort(8080); setWorkloadPath('/healthz');
+    } else if (imageName === 'kibana') {
+      setEvaluationMode('AUTO'); setWorkloadPort(5601); setWorkloadPath('/api/status');
+    } else if (imageName === 'influxdb') {
+      setEvaluationMode('AUTO'); setWorkloadPort(8086); setWorkloadPath('/health');
+    } else if (imageName === 'minio') {
+      setEvaluationMode('AUTO'); setWorkloadPort(9000); setWorkloadPath('/minio/health/live');
+    } else if (imageName === 'sonarqube') {
+      setEvaluationMode('AUTO'); setWorkloadPort(9000); setWorkloadPath('/api/system/status');
+    } else if (imageName === 'keycloak' || imageName === 'tomcat') {
+      setEvaluationMode('AUTO'); setWorkloadPort(8080); setWorkloadPath(imageName === 'keycloak' ? '/health/ready' : '/');
+    } else if (imageName === 'traefik') {
+      setEvaluationMode('AUTO'); setWorkloadPort(8080); setWorkloadPath('/ping');
+    } else if (imageName === 'consul') {
+      setEvaluationMode('AUTO'); setWorkloadPort(8500); setWorkloadPath('/v1/status/leader');
+    } else if (imageName === 'grafana' || imageName === 'grafana-enterprise') {
+      setEvaluationMode('AUTO'); setWorkloadPort(3000); setWorkloadPath('/api/health');
+    } else if (imageName === 'jenkins' || imageName === 'jenkins-lts') {
+      setEvaluationMode('AUTO'); setWorkloadPort(8080); setWorkloadPath('/login');
+    } else if (imageName === 'nginx-unprivileged') {
+      setEvaluationMode('AUTO'); setWorkloadPort(8080); setWorkloadPath('/');
+    } else if (['nginx', 'httpd', 'apache', 'caddy', 'wordpress'].includes(imageName)) {
+      setEvaluationMode('AUTO'); setWorkloadPort(80); setWorkloadPath('/');
+    } else if (['ubuntu', 'debian', 'alpine', 'python', 'node', 'eclipse-temurin'].includes(imageName)) {
+      setEvaluationMode('LIVE_CPU'); setWorkloadPort(80); setWorkloadPath('/');
+    } else {
+      setEvaluationMode('AUTO');
+      setWorkloadPort(80); setWorkloadPath('/');
+    }
+  }
 
   const initials = user.display_name.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase();
 
@@ -344,13 +403,12 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
       <aside className={`sidebar ${mobileNav ? 'open' : ''}`}>
         <div className="brand">
           <div className="brand-mark"><Cloud size={23} /><span /></div>
-          <div><b>Aegis<span>Cloud</span></b><small>CONTROL PLANE</small></div>
+          <div><b>Ritvex<span>Cloud</span></b><small>EVALUATION PLATFORM</small></div>
           <button className="icon-btn mobile-close" onClick={() => setMobileNav(false)}><X size={18} /></button>
         </div>
-        <div className="workspace">
+        <div className="workspace" aria-label="Signed-in account">
           <div className="workspace-icon"><Layers3 size={17} /></div>
           <div><b>{user.display_name}</b><small>{user.email}</small></div>
-          <ChevronDown size={15} />
         </div>
         {nav.map(group => (
           <div className="nav-group" key={group.title}>
@@ -364,7 +422,7 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
           </div>
         ))}
         <div className="sidebar-bottom">
-          <div className="status-row"><span className="green-dot" /> API service <strong>{error ? 'Offline' : 'Connected'}</strong></div>
+          <div className="status-row"><span className={error ? 'red-dot' : 'green-dot'} /> API service <strong className={error ? 'offline' : ''}>{error ? 'Offline' : 'Connected'}</strong></div>
           <div className="sidebar-foot">
             <div className="avatar">{initials}</div>
             <div><b>{user.display_name}</b><small>{user.username}</small></div>
@@ -380,10 +438,9 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
             <span className="crumb">Workspace</span><span className="slash">/</span><b>{page}</b>
           </div>
           <div className="top-right">
-            <span className="env-badge"><span className="green-dot" /> LOCAL ENVIRONMENT</span>
+            <span className="env-badge"><span className={error ? 'red-dot' : 'green-dot'} /> {error ? 'API DISCONNECTED' : 'LOCAL EVALUATION'}</span>
             <span className="top-separator" />
-            <button className="icon-btn" title="Refresh data" onClick={() => void load()}><RefreshCw size={16} /></button>
-            <div className="avatar topbar-avatar" title={user.display_name}>{initials}</div>
+            <button className="icon-btn" title="Refresh data" aria-label="Refresh data" onClick={() => void load()}><RefreshCw size={16} /></button>
           </div>
         </header>
 
@@ -394,15 +451,16 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
             <div>
               <div className="eyebrow"><span className="eyebrow-square" /> CLOUD SYSTEMS / EVALUATION</div>
               <h1>{page === 'Overview' ? 'Auto-scaling overview' : page}</h1>
-              <p>{page === 'Overview' ? 'Monitor workloads, understand scaling decisions, and compare strategy behaviour.' : page === 'Image Registry' ? 'Register container image references before using them in controlled experiments.' : page === 'Experiments' ? 'Run repeatable workloads and compare CPU, trend, and latency scaling.' : page === 'Live Telemetry' ? 'Real-time metrics scraped from Prometheus every 5 seconds.' : page === 'Strategy Comparison' ? 'Compare recorded experiment results using a transparent scoring formula.' : page === 'Scaling Events' ? 'Trace why a policy changed the requested replica count.' : 'Cloud portability and observability connections.'}</p>
+              <p>{page === 'Overview' ? 'Monitor workloads, understand scaling decisions, and compare strategy behaviour.' : page === 'Image Registry' ? 'Register container image references before using them in controlled experiments.' : page === 'Experiments' ? 'Run repeatable workloads and compare CPU, trend, and latency scaling.' : page === 'Live Telemetry' ? 'Inspect recent workload and host metrics, with source labels for every sample.' : page === 'Strategy Comparison' ? 'Compare recorded experiment results using a transparent scoring formula.' : page === 'Scaling Events' ? 'Trace why a policy changed the requested replica count.' : 'Inspect the local runtime, metrics, and recommendation services used for evaluations.'}</p>
             </div>
             <div className="heading-actions">
-              <span className="freshness"><span className="green-dot" /> Refreshes every 4s</span>
-              {page === 'Image Registry' ? <button className="primary-btn" onClick={() => setShowImageForm(true)}><Plus size={16} /> Register image</button> : page === 'Experiments' || page === 'Overview' ? <button className="primary-btn" onClick={() => setShowExpForm(true)}><Play size={15} fill="currentColor" /> New evaluation</button> : null}
+              <span className="freshness"><span className={error ? 'red-dot' : 'green-dot'} /> {error ? 'Waiting for API' : 'Refreshes every 4s'}</span>
+              {page === 'Image Registry' ? <button className="primary-btn" onClick={() => setShowImageForm(true)}><Plus size={16} /> Register image</button> : page === 'Experiments' || page === 'Overview' ? <button className="primary-btn" onClick={() => { void loadInfra(); selectEvaluationImage(expImage || images[0]?.image_ref || ''); setShowExpForm(true); }}><Play size={15} fill="currentColor" /> New evaluation</button> : null}
             </div>
           </div>
 
           {notice && <div className="toast"><Check size={16} />{notice}<button onClick={() => setNotice('')}><X size={15} /></button></div>}
+          {loading && !overview && !error && <div className="loading-state"><RefreshCw size={17} className="spin" /><span>Connecting to the evaluation API…</span></div>}
 
           {/* ── Overview ───────────────────────────────────────────────── */}
           {page === 'Overview' && <>
@@ -426,7 +484,7 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
                 <div className="float-node node-three"><Layers3 size={17} /><span>REPLICAS</span></div>
               </div>
             </div>
-            <div className="section-title-row"><div><h3>Environment snapshot</h3><p>Observed host values and recorded experiment telemetry</p></div><span className="mini-label">LIVE SNAPSHOT <span className="green-dot" /></span></div>
+            <div className="section-title-row"><div><h3>Environment snapshot</h3><p>Observed host values and recorded experiment telemetry</p></div><span className="mini-label">LATEST DATA <span className={error ? 'red-dot' : 'green-dot'} /></span></div>
             <div className="stat-grid">
               <Stat icon={<Layers3 size={18} />} label="REGISTERED IMAGES" value={overview?.images_registered ?? images.length} sub="Container references" tone="blue" />
               <Stat icon={<ChartNoAxesCombined size={18} />} label="TOTAL EVALUATIONS" value={overview?.experiments_total ?? experiments.length} sub={`${overview?.experiments_running ?? 0} currently running`} tone="purple" />
@@ -437,7 +495,7 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
               <section className="panel chart-panel">
                 <div className="panel-header"><div><h3>Runtime signal history</h3><p>Last {chartData.length} persisted samples · CPU utilisation</p></div><span className="legend"><i className="legend-line blue-line" /> CPU %</span></div>
                 {chartData.length ? <div className="chart-area"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chartData} margin={{ top: 8, right: 8, left: -22, bottom: 0 }}><defs><linearGradient id="cpuFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#6366f1" stopOpacity={.32} /><stop offset="100%" stopColor="#6366f1" stopOpacity={0} /></linearGradient></defs><CartesianGrid strokeDasharray="3 5" stroke="#1e2d45" vertical={false} /><XAxis dataKey="time" tick={{ fill: '#7d8ba2', fontSize: 10 }} tickLine={false} axisLine={false} minTickGap={24} /><YAxis domain={[0, 100]} tick={{ fill: '#7d8ba2', fontSize: 10 }} tickLine={false} axisLine={false} /><Tooltip contentStyle={{ background: '#0d1829', border: '1px solid #2a3f5c', borderRadius: 10, color: '#edf4ff' }} /><Area type="monotone" dataKey="cpu" stroke="#6366f1" strokeWidth={2.5} fill="url(#cpuFill)" name="CPU %" isAnimationActive={false} /></AreaChart></ResponsiveContainer></div> : <Empty icon={<Activity />} title="No telemetry yet" text="Run an evaluation to populate workload samples." />}
-                <div className="chart-foot"><span><span className="green-dot" /> Metrics API polling active</span><span>{metrics.length ? `Last sample ${time(metrics[metrics.length - 1]?.timestamp)}` : 'Waiting for first sample'}</span></div>
+                <div className="chart-foot"><span><span className={error ? 'red-dot' : 'green-dot'} /> {error ? 'Metrics connection unavailable' : 'Metrics stream connected'}</span><span>{metrics.length ? `Last sample ${time(metrics[metrics.length - 1]?.timestamp)}` : 'Waiting for first sample'}</span></div>
               </section>
               <section className="panel recent-panel">
                 <div className="panel-header"><div><h3>Recent scaling decisions</h3><p>Latest policy actions and context</p></div><button className="text-btn" onClick={() => setPage('Scaling Events')}>View all <ArrowUpRight size={13} /></button></div>
@@ -454,7 +512,7 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
           {/* ── Image Registry ─────────────────────────────────────────── */}
           {page === 'Image Registry' && <>
             <div className="callout"><Box size={19} /><div><b>Docker image registration</b><p>Register an image reference such as <code>nginx:1.27-alpine</code> or <code>ghcr.io/your-org/service:1.2.0</code>. Registration stores metadata only; it does not pull, scan, or deploy the image.</p></div><button className="secondary-btn" onClick={() => void discoverImages()}><RefreshCw size={14} /> Discover local Docker</button></div>
-            <div className="registry-toolbar"><div className="search-like"><Layers3 size={16} /><span>{images.length} registered image references</span></div><span className="mini-label">PERSISTED REGISTRY</span></div>
+            <div className="registry-toolbar"><span className="registry-count"><Layers3 size={16} /> {images.length} registered image references</span><span className="mini-label">PERSISTED REGISTRY</span></div>
             <div className="image-grid">
               {images.map(img => <div className="image-card" key={img.id}><div className="image-card-top"><div className="image-icon"><Box size={20} /></div><span className="status-pill success"><i /> {img.status}</span></div><h3>{img.display_name}</h3><code className="image-ref">{img.image_ref}</code><div className="image-meta"><span><Cloud size={13} />{img.registry}</span><span>TAG <b>{img.tag}</b></span></div><div className="image-card-bottom"><span>Added {new Date(img.created_at).toLocaleDateString()}</span><button className="icon-btn danger-btn" title="Remove registration" onClick={() => void deleteImage(img.id)}><Trash2 size={15} /></button></div></div>)}
               {images.length === 0 && <Empty icon={<Box />} title="No images registered" text="Register a container reference to begin evaluation." />}
@@ -468,14 +526,14 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
               <div className="small-kpi"><span>COMPLETED RUNS</span><b>{experiments.filter(e => e.status === 'COMPLETED').length}</b><small>Results persisted</small></div>
               <div className="small-kpi"><span>STRATEGIES</span><b>03</b><small>CPU · Trend · Latency</small></div>
             </div>
-            <div className="section-title-row"><div><h3>All evaluations</h3><p>Each run uses the same configured workload across selected strategies.</p></div><button className="primary-btn" onClick={() => setShowExpForm(true)}><Plus size={15} /> Configure run</button></div>
+            <div className="section-title-row"><div><h3>All evaluations</h3><p>Each strategy runs against an independent instance of the configured workload.</p></div><button className="primary-btn" onClick={() => { void loadInfra(); selectEvaluationImage(expImage || images[0]?.image_ref || ''); setShowExpForm(true); }}><Plus size={15} /> Configure run</button></div>
             <ExperimentTable experiments={experiments} onSelect={id => { setSelectedExp(id); setPage('Strategy Comparison'); }} />
             {selected && <div className="panel selected-run"><div className="panel-header"><div><h3>Selected evaluation</h3><p>{selected.name}</p></div><span className={`status-pill ${selected.status === 'COMPLETED' ? 'success' : selected.status === 'RUNNING' ? 'running' : 'neutral'}`}><i />{selected.status}</span></div><div className="details-row"><div><small>IMAGE REFERENCE</small><code>{selected.image_ref}</code></div><div><small>WORKLOAD</small><b>{selected.workload}</b></div><div><small>STRATEGIES</small><b>{selected.strategy}</b></div><div><small>DATA SOURCE</small><b>{(selected.source || 'SIMULATED_WORKLOAD').replaceAll('_', ' ')}</b></div></div><button className="secondary-btn" onClick={() => setPage('Strategy Comparison')}>View comparison <GitCompare size={14} /></button></div>}
           </>}
 
           {/* ── Live Telemetry ─────────────────────────────────────────── */}
           {page === 'Live Telemetry' && <>
-            <div className="callout"><Activity size={19} /><div><b>Live Prometheus telemetry active</b><p>Real-time metrics are scraped from Prometheus every 5 seconds. CPU and memory come from cAdvisor; latency and request rate from API instrumentation.</p></div><button className="secondary-btn" onClick={() => void pullPrometheus()}><RefreshCw size={14} /> Snapshot now</button></div>
+            <div className="callout"><Activity size={19} /><div><b>{infraStatus?.prometheus?.healthy ? 'Prometheus telemetry connected' : 'Telemetry feed'}</b><p>Metrics update from the API stream and periodic refresh. Prometheus sourced samples appear when the Prometheus integration is available.</p></div><button className="secondary-btn" onClick={() => void pullPrometheus()}><RefreshCw size={14} /> Snapshot now</button></div>
             {promSnapshot && <div className="panel prom-snapshot"><div className="panel-header"><div><h3>Prometheus snapshot</h3><p>Source: PROMETHEUS · {time(promSnapshot.timestamp)}</p></div><span className={`status-pill ${promSnapshot.status === 'ok' ? 'success' : 'running'}`}><i />{promSnapshot.status.toUpperCase()}</span></div><div className="prom-values">{[['CPU utilization', promSnapshot.values.cpu_percent, '%'], ['Memory utilization', promSnapshot.values.memory_percent, '%'], ['P95 latency', promSnapshot.values.p95_latency_ms, 'ms'], ['Request rate', promSnapshot.values.request_rate, 'req/s'], ['Available replicas', promSnapshot.values.available_replicas, '']].map(([label, value, unit]) => <div className="prom-value" key={String(label)}><small>{label}</small><b>{typeof value === 'number' ? `${fmt(value)}${unit}` : 'No series'}</b></div>)}</div><p className="prom-note">{promSnapshot.note}</p></div>}
             <div className="stat-grid">
               <Stat icon={<Cpu size={18} />} label="HOST CPU" value={`${fmt(overview?.host_metrics.cpu_percent)}%`} sub="Observed host" tone="blue" />
@@ -492,7 +550,7 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
 
           {/* ── Strategy Comparison ─────────────────────────────────────── */}
           {page === 'Strategy Comparison' && <>
-            <div className="callout"><GitCompare size={19} /><div><b>Evaluation, not a universal ranking</b><p>The score is a transparent composite metric (0–100) derived from recorded runs. When Prometheus is connected, experiments observe real container metrics.</p></div></div>
+            <div className="callout"><GitCompare size={19} /><div><b>Compare like-for-like runs</b><p>Scores use the selected run’s latency target, average CPU use, and scaling events. When latency is unavailable, the score uses CPU and scaling events only. Treat scores as workload-specific, not as a universal ranking.</p></div></div>
             <div className="comparison-selector"><label>Evaluation run</label><select value={selected?.id || ''} onChange={e => setSelectedExp(e.target.value)}><option value="">Select a completed evaluation</option>{experiments.filter(e => e.status === 'COMPLETED').map(e => <option key={e.id} value={e.id}>{e.name}</option>)}</select></div>
             {selected?.status === 'COMPLETED' && selected.results ? <>
               <div className="section-title-row"><div><h3>{selected.name}</h3><p>Workload: {selected.workload} · {selected.image_ref}</p></div><span className="status-pill success"><i /> COMPLETED</span></div>
@@ -504,19 +562,26 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
                     <div className="score-number">{fmt(r.evaluation_score, 1)}<small>/100</small></div>
                     <div className="score-meter"><span style={{ width: `${Math.max(0, Math.min(100, r.evaluation_score || 0))}%` }} /></div>
                     <div className="metric-rows">
-                      <MetricRow label="Average latency" value={`${fmt(r.avg_latency_ms)} ms`} />
-                      <MetricRow label="P95 latency" value={`${fmt(r.p95_latency_ms)} ms`} />
+                      <MetricRow label="Average latency" value={r.latency_available === false ? 'N/A · no HTTP endpoint' : `${fmt(r.avg_latency_ms)} ms`} />
+                      <MetricRow label="P95 latency" value={r.latency_available === false ? 'N/A' : `${fmt(r.p95_latency_ms)} ms`} />
                       <MetricRow label="Average CPU" value={`${fmt(r.avg_cpu_percent)}%`} />
                       <MetricRow label="Average replicas" value={fmt(r.avg_replicas, 2)} />
                       <MetricRow label="Scaling events" value={r.scaling_events} />
                     </div>
-                    <div className="source-label"><span className={r.source === 'PROMETHEUS' ? 'green-dot' : 'orange-dot'} /> {r.source.replaceAll('_', ' ')}</div>
+                    <div className="source-label"><span className={r.source === 'PROMETHEUS' || r.source.startsWith('DOCKER_') ? 'green-dot' : 'orange-dot'} /> {r.source.replaceAll('_', ' ')}</div>
                   </div>
                 ))}
               </div>
-              <div className="panel comparison-chart"><div className="panel-header"><div><h3>Latency vs CPU</h3><p>Strategy-level averages from this run</p></div></div><div className="chart-area"><ResponsiveContainer width="100%" height="100%"><AreaChart data={Object.entries(selected.results).map(([strategy, r]) => ({ strategy, latency: r.avg_latency_ms, cpu: r.avg_cpu_percent }))}><CartesianGrid strokeDasharray="3 5" stroke="#1e2d45" vertical={false} /><XAxis dataKey="strategy" tick={{ fill: '#a4b1c5', fontSize: 11 }} tickLine={false} axisLine={false} /><YAxis tick={{ fill: '#7d8ba2', fontSize: 10 }} tickLine={false} axisLine={false} /><Tooltip contentStyle={{ background: '#0d1829', border: '1px solid #2a3f5c', borderRadius: 10, color: '#edf4ff' }} /><Area dataKey="latency" stroke="#8b5cf6" fill="#8b5cf6" fillOpacity={.15} name="Avg latency (ms)" /><Line dataKey="cpu" stroke="#6366f1" strokeWidth={2.5} name="Avg CPU (%)" /></AreaChart></ResponsiveContainer></div></div>
-              <p className="formula-note"><b>Score formula:</b> 100 − 35 × (average latency / target latency) − 0.25 × average CPU − 0.7 × scaling events, clamped to 0–100.</p>
-            </> : <Empty icon={<GitCompare />} title="No completed evaluation selected" text="Run an evaluation with at least one scaling strategy to compare results." />}
+              <div className="panel comparison-chart">
+                <div className="panel-header"><div><h3>Strategy outcome comparison</h3><p>{Object.values(selected.results).every(r => r.workload_mode === 'LIVE_CONTAINER') ? 'The image has no reachable HTTP endpoint. CPU, memory, replicas, and scaling are measured from its running containers; request rate and latency are unavailable.' : Object.values(selected.results).every(r => r.source.startsWith('DOCKER_')) ? 'Each policy ran against its own live Docker workload; metrics and scaling events were measured during that run.' : Object.values(selected.results).every(r => r.source === 'PROMETHEUS') ? 'Live Prometheus observations are shared across policies; replicas and scaling events show each policy’s distinct decisions.' : 'Metrics and scaling decisions come from the controlled simulated workload.'}</p></div></div>
+                <div className="strategy-metric-charts">
+                  <section><h4>Average latency (ms)</h4><div className="chart-area"><ResponsiveContainer width="100%" height="100%"><BarChart data={Object.entries(selected.results).map(([strategy, r]) => ({ strategy, value: r.latency_available === false ? null : r.avg_latency_ms }))} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}><CartesianGrid strokeDasharray="3 5" stroke="#1e2d45" vertical={false} /><XAxis dataKey="strategy" tick={{ fill: '#a4b1c5', fontSize: 11 }} tickLine={false} axisLine={false} /><YAxis tick={{ fill: '#7d8ba2', fontSize: 10 }} tickLine={false} axisLine={false} /><Tooltip contentStyle={{ background: '#0d1829', border: '1px solid #2a3f5c', borderRadius: 10, color: '#edf4ff' }} formatter={(value) => [value == null ? 'N/A' : `${fmt(Number(value), 2)} ms`, 'Average latency']} /><Bar dataKey="value" fill="#8b5cf6" radius={[4, 4, 0, 0]} name="Average latency" /></BarChart></ResponsiveContainer></div></section>
+                  <section><h4>Average CPU (%)</h4><div className="chart-area"><ResponsiveContainer width="100%" height="100%"><BarChart data={Object.entries(selected.results).map(([strategy, r]) => ({ strategy, value: r.avg_cpu_percent }))} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}><CartesianGrid strokeDasharray="3 5" stroke="#1e2d45" vertical={false} /><XAxis dataKey="strategy" tick={{ fill: '#a4b1c5', fontSize: 11 }} tickLine={false} axisLine={false} /><YAxis domain={[0, 100]} tick={{ fill: '#7d8ba2', fontSize: 10 }} tickLine={false} axisLine={false} /><Tooltip contentStyle={{ background: '#0d1829', border: '1px solid #2a3f5c', borderRadius: 10, color: '#edf4ff' }} formatter={(value) => [`${fmt(Number(value), 2)}%`, 'Average CPU']} /><Bar dataKey="value" fill="#6366f1" radius={[4, 4, 0, 0]} name="Average CPU" /></BarChart></ResponsiveContainer></div></section>
+                  <section><h4>Scaling events</h4><div className="chart-area"><ResponsiveContainer width="100%" height="100%"><BarChart data={Object.entries(selected.results).map(([strategy, r]) => ({ strategy, value: r.scaling_events }))} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}><CartesianGrid strokeDasharray="3 5" stroke="#1e2d45" vertical={false} /><XAxis dataKey="strategy" tick={{ fill: '#a4b1c5', fontSize: 11 }} tickLine={false} axisLine={false} /><YAxis allowDecimals={false} tick={{ fill: '#7d8ba2', fontSize: 10 }} tickLine={false} axisLine={false} /><Tooltip contentStyle={{ background: '#0d1829', border: '1px solid #2a3f5c', borderRadius: 10, color: '#edf4ff' }} formatter={(value) => [Number(value), 'Scaling events']} /><Bar dataKey="value" fill="#14b8a6" radius={[4, 4, 0, 0]} name="Scaling events" /></BarChart></ResponsiveContainer></div></section>
+                </div>
+              </div>
+              <p className="formula-note"><b>Score formula:</b> {Object.values(selected.results).every(r => r.latency_available === false) ? '100 − 0.25 × average CPU − 0.7 × scaling events (latency is unavailable without an HTTP endpoint), clamped to 0–100.' : '100 − 35 × (average latency / target latency) − 0.25 × average CPU − 0.7 × scaling events, clamped to 0–100.'}</p>
+            </> : selected?.status === 'FAILED' ? <Empty icon={<AlertCircle />} title="Workload evaluation failed" text={selected.error || 'Check that the image serves an unauthenticated HTTP GET request on the configured port and path.'} /> : <Empty icon={<GitCompare />} title="No completed evaluation selected" text="Run an evaluation with at least one scaling strategy to compare results." />}
           </>}
 
           {/* ── Scaling Events ─────────────────────────────────────────── */}
@@ -539,30 +604,31 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
               <Stat icon={<Activity size={18} />} label="WORKLOAD REPLICAS" value={infraRec?.current_metrics?.containers ?? '—'} sub={`Source: ${infraRec?.replica_source ?? '—'}`} tone="green" />
             </div>
             <div className="panel infra-panel">
-              <div className="panel-header"><div><h3>Integration status</h3><p>Live connection health across all platform components</p></div><button className="secondary-btn" onClick={() => void loadInfra()}><RefreshCw size={14} /> Refresh</button></div>
+                <div className="panel-header"><div><h3>Integration status</h3><p>Connection health for services used by this local evaluation environment</p></div><button className="secondary-btn" onClick={() => void loadInfra()}><RefreshCw size={14} /> Refresh</button></div>
               {([
                 ['Metrics API', true, 'REST ingestion endpoint + SSE stream · real-time sample delivery active'],
                 ['Persistent store', true, 'SQLite database; data volume mounted and persisting across restarts'],
-                ['Docker engine', infraStatus?.docker?.connected, infraStatus?.docker?.connected ? `${infraStatus.docker.count} containers visible via Docker socket` : 'Waiting for Docker socket access'],
-                ['Prometheus / OpenTelemetry', infraStatus?.prometheus?.healthy, infraStatus?.prometheus?.healthy ? `Live scrape every 5 s · ${infraStatus.prometheus.url}` : 'Connecting to Prometheus…'],
-                ['Kubernetes HPA advisor', true, `Scaling recommendations computed live · replica source: ${infraRec?.replica_source ?? 'detecting…'} · ${infraRec?.history_points ?? 0} history points`],
-                ['Grafana dashboards', infraStatus?.grafana?.healthy, infraStatus?.grafana?.healthy ? 'Auto-provisioned · Prometheus datasource + autoscaling dashboard loaded' : 'Starting up — available at http://localhost:3000 (admin / aegis123)'],
+                ['Docker engine', infraStatus?.docker?.connected, infraStatus?.docker?.connected ? `${infraStatus.docker.count} containers visible via Docker socket` : infraStatus?.docker?.error ? `Docker socket unavailable: ${infraStatus.docker.error}` : 'Waiting for Docker socket access'],
+                ['Prometheus metrics', infraStatus?.prometheus?.healthy, infraStatus?.prometheus?.healthy ? `Scrape endpoint connected · ${infraStatus.prometheus.url}` : 'Prometheus endpoint is not connected'],
+                ['Scaling recommendations', Boolean(infraRec), infraRec ? `Computed from observed metrics · replica source: ${infraRec.replica_source} · ${infraRec.history_points} history points` : 'Waiting for enough telemetry to calculate recommendations'],
+                ['Grafana dashboards', infraStatus?.grafana?.healthy, infraStatus?.grafana?.healthy ? 'Dashboard service is reachable on this environment' : 'Dashboard service is not connected'],
               ] as [string, boolean | undefined, string][]).map(([name, ok, desc]) => (
                 <div className="integration-row" key={name}>
                   <div className="integration-icon"><Server size={18} /></div>
                   <div className="integration-copy"><b>{name}</b><small>{desc}</small></div>
-                  <span className={`status-pill ${ok ? 'success' : 'running'}`}><i />{ok ? 'Active' : 'Starting'}</span>
+                  <span className={`status-pill ${ok ? 'success' : ok === false ? 'neutral' : 'running'}`}><i />{ok ? 'Connected' : ok === false ? 'Unavailable' : 'Checking'}</span>
                 </div>
               ))}
             </div>
             {infraRec && <div className="panel">
-              <div className="panel-header"><div><h3>Live scaling advisor</h3><p>HPA-style replica recommendations · Prometheus metrics · updates every 10 s</p></div><span className="mini-label"><span className="green-dot" /> PROMETHEUS LIVE</span></div>
+              <div className="panel-header"><div><h3>Scaling recommendations</h3><p>{infraRec.latest_experiment ? `Using ${infraRec.latest_experiment.name} · ${infraRec.latest_experiment.status.toLowerCase()} settings · current observed metrics` : 'No experiment configured; using platform defaults'} · updates every 10 s</p></div><span className="mini-label"><span className={infraStatus?.prometheus?.healthy ? 'green-dot' : 'red-dot'} /> {infraStatus?.prometheus?.healthy ? 'PROMETHEUS CONNECTED' : 'PROMETHEUS OFFLINE'}</span></div>
               <div className="advisor-grid">
-                {Object.entries(infraRec.recommendations as Record<string, { recommended_replicas: number; reason: string; current: number }>).map(([strategy, rec]) => (
+                {Object.entries(infraRec.recommendations as Record<string, { recommended_replicas: number; reason: string; current: number; target_cpu: number; target_latency: number; min_replicas: number; max_replicas: number }>).map(([strategy, rec]) => (
                   <div className={`advisor-card advisor-${strategy.toLowerCase()}`} key={strategy}>
                     <div className="advisor-head"><span className="type-chip">{strategy}</span></div>
                     <div className="advisor-value">{rec.recommended_replicas}<small> replicas</small></div>
                     <div className="advisor-reason">{rec.reason}</div>
+                    <div className="advisor-reason">Targets: CPU {fmt(rec.target_cpu)}% · latency {fmt(rec.target_latency)} ms · range {rec.min_replicas}–{rec.max_replicas}</div>
                     <div className={`advisor-delta ${rec.recommended_replicas > rec.current ? 'up' : rec.recommended_replicas < rec.current ? 'down' : ''}`}>
                       {rec.recommended_replicas > rec.current ? <><ArrowUpRight size={13} /> Scale up</> : rec.recommended_replicas < rec.current ? <><ArrowDownRight size={13} /> Scale down</> : '● Hold'}
                     </div>
@@ -570,12 +636,12 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
                 ))}
               </div>
               <div className="advisor-footer">
+                <span><b>Policy range:</b> {infraRec.policy_config.min_replicas}–{infraRec.policy_config.max_replicas}</span>
                 <span><b>CPU:</b> {fmt(infraRec.current_metrics.cpu_percent)}%</span>
                 <span><b>P95 Latency:</b> {infraRec.current_metrics.latency_ms > 0 ? `${fmt(infraRec.current_metrics.latency_ms)} ms` : '—'}</span>
                 <span><b>Req/s:</b> {infraRec.current_metrics.request_rate > 0 ? fmt(infraRec.current_metrics.request_rate, 4) : '—'}</span>
                 <span><b>Replicas:</b> {infraRec.current_metrics.containers} <small style={{ color: '#6b7c96' }}>({infraRec.replica_source})</small></span>
                 <span><b>History:</b> {infraRec.history_points} pts</span>
-                {infraStatus?.grafana?.healthy && <a href="http://localhost:3000" target="_blank" rel="noreferrer" className="text-btn">Open Grafana <ArrowUpRight size={13} /></a>}
               </div>
             </div>}
             {infraStatus?.docker?.containers?.length > 0 && <div className="panel table-panel">
@@ -587,7 +653,7 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
           </>}
 
           <footer className="page-footer">
-            <span>AEGISCLOUD <b>·</b> CLOUD-AGNOSTIC AUTO-SCALING EVALUATION</span>
+            <span>RITVEXCLOUD <b>·</b> CLOUD-AGNOSTIC AUTO-SCALING EVALUATION</span>
             <span><span className="green-dot" /> API {error ? 'DISCONNECTED' : 'CONNECTED'} <b>·</b> {new Date().getFullYear()} · Signed in as <b>{user.display_name}</b></span>
           </footer>
         </div>
@@ -602,13 +668,19 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
         </form>
       </Modal>}
 
-      {showExpForm && <Modal title="Configure evaluation" subtitle="Run identical workload conditions against selected scaling policies." onClose={() => setShowExpForm(false)} wide>
+      {showExpForm && <Modal title="Configure evaluation" subtitle="Run each scaling policy against an independent instance of the selected image." onClose={() => setShowExpForm(false)} wide>
         <form className="form-stack" onSubmit={createExperiment}>
           <label>Evaluation name<input required value={expName} onChange={e => setExpName(e.target.value)} /></label>
-          <label>Registered image<select required value={expImage} onChange={e => setExpImage(e.target.value)}><option value="">Select an image</option>{images.map(i => <option key={i.id} value={i.image_ref}>{i.display_name} · {i.image_ref}</option>)}</select>{images.length === 0 && <small>Register an image reference first.</small>}</label>
+          <label>Registered image<select required value={expImage} onChange={e => selectEvaluationImage(e.target.value)}><option value="">Select an image</option>{images.map(i => <option key={i.id} value={i.image_ref}>{i.display_name} · {i.image_ref}</option>)}</select>{images.length === 0 && <small>Register an image reference first.</small>}</label>
+          <label>Evaluation mode<select value={evaluationMode} onChange={e => setEvaluationMode(e.target.value as 'AUTO' | 'LIVE_HTTP' | 'LIVE_MYSQL' | 'LIVE_CPU' | 'SIMULATED')}><option value="AUTO">Automatic (detect image protocol)</option><option value="LIVE_HTTP">Live HTTP workload</option><option value="LIVE_MYSQL">Live MySQL workload</option><option value="LIVE_CPU">Live CPU benchmark (Linux base images)</option><option value="SIMULATED">Controlled simulation</option></select><small>Automatic mode selects standard adapters for web, database, cache, queue, and monitoring images. For other images it uses exposed-port metadata and probes common HTTP health paths; images with no service endpoint fall back to a CPU/container workload when the image can run a shell.</small></label>
+          <div className="form-two">
+            {evaluationMode !== 'LIVE_CPU' && <label>{evaluationMode === 'LIVE_MYSQL' ? 'MySQL port' : 'Service port'}<input type="number" min={1} max={65535} value={workloadPort} onChange={e => setWorkloadPort(Number(e.target.value))} /><small>{evaluationMode === 'LIVE_MYSQL' ? 'MySQL protocol port (normally 3306).' : 'Port exposed by the selected image.'}</small></label>}
+            {evaluationMode !== 'LIVE_MYSQL' && evaluationMode !== 'LIVE_CPU' && <label>Request path<input value={workloadPath} onChange={e => setWorkloadPath(e.target.value)} placeholder="/" /><small>Unauthenticated HTTP GET endpoint used for the workload.</small></label>}
+          </div>
+          <small>This is the maximum total evaluation time, including image startup, shared across selected strategies. Slow startup leaves less time for measurement.</small>
           <div className="form-two">
             <label>Workload profile<select value={workload} onChange={e => setWorkload(e.target.value)}><option value="RAMP">Gradual ramp</option><option value="SPIKE">Traffic spike</option><option value="STEADY">Steady load</option><option value="WAVE">Periodic waves</option></select></label>
-            <label>Evaluation duration<select value={duration} onChange={e => setDuration(Number(e.target.value))}><option value={30}>30 seconds (quick demo)</option><option value={60}>60 seconds</option><option value={120}>120 seconds</option><option value={300}>5 minutes</option></select></label>
+            <label>Total workload duration<select value={duration} onChange={e => setDuration(Number(e.target.value))}><option value={30}>30 seconds (quick demo)</option><option value={60}>60 seconds</option><option value={120}>120 seconds</option><option value={300}>5 minutes</option></select></label>
           </div>
           <div className="field-label">SCALING STRATEGIES <small>Choose one or more</small></div>
           <div className="strategy-selects">
@@ -624,8 +696,8 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
             <label>Target latency ms<input type="number" min={10} max={10000} value={targetLatency} onChange={e => setTargetLatency(Number(e.target.value))} /></label>
             <label>Replica range<div className="range-inputs"><input aria-label="Minimum replicas" type="number" min={1} max={maxReplicas} value={minReplicas} onChange={e => setMinReplicas(Number(e.target.value))} /><span>to</span><input aria-label="Maximum replicas" type="number" min={minReplicas} max={100} value={maxReplicas} onChange={e => setMaxReplicas(Number(e.target.value))} /></div></label>
           </div>
-          <div className={`sim-note ${promSamples.length > 0 ? 'live-note' : ''}`}>
-            {promSamples.length > 0 ? <><Activity size={16} /><span><b>Live Prometheus mode</b> — metrics sampled from real container telemetry. Each strategy evaluated against the identical observation sequence.</span></> : <><Activity size={16} /><span><b>Controlled simulation</b> — output will be labelled SIMULATED_WORKLOAD and is not real cloud telemetry.</span></>}
+          <div className={`sim-note ${evaluationMode === 'SIMULATED' || (!infraStatus?.docker?.connected && evaluationMode === 'AUTO') ? '' : 'live-note'}`}>
+            {evaluationMode === 'SIMULATED' || (!infraStatus?.docker?.connected && evaluationMode === 'AUTO') ? <><Activity size={16} /><span><b>Controlled simulation</b> — results are modelled and labelled SIMULATED_WORKLOAD.</span></> : evaluationMode === 'LIVE_MYSQL' ? <><Activity size={16} /><span><b>Live MySQL workload</b> — each strategy starts isolated MySQL containers and measures real insert/select query latency, container CPU/memory, and replica changes.</span></> : evaluationMode === 'LIVE_CPU' ? <><Activity size={16} /><span><b>Live CPU benchmark</b> — measured shell tasks execute inside each Linux container; CPU, memory, task latency, throughput, and scaling events are collected from the live run.</span></> : <><Activity size={16} /><span><b>Live Docker workload</b> — each strategy starts and scales its own containers. Automatic mode probes exposed ports and common unauthenticated health paths; non-HTTP apps are observed as container-only runs.</span></>}
           </div>
           <div className="modal-actions"><button type="button" className="secondary-btn" onClick={() => setShowExpForm(false)}>Cancel</button><button type="submit" className="primary-btn" disabled={!expImage || strategies.length === 0 || maxReplicas < minReplicas}><Play size={14} fill="currentColor" /> Start evaluation</button></div>
         </form>
@@ -636,7 +708,7 @@ function Dashboard({ user, onLogout }: { user: AuthUser; onLogout: () => void })
 
 /* ── Shared components ───────────────────────────────────────────────────── */
 function Stat({ icon, label, value, sub, tone }: { icon: ReactNode; label: string; value: ReactNode; sub: string; tone: string }) {
-  return <div className="stat-card"><div className="stat-top"><div className={`stat-icon ${tone}`}>{icon}</div><span className="stat-tag">LIVE</span></div><div className="stat-label">{label}</div><div className="stat-value">{value}</div><div className="stat-sub">{sub}</div></div>;
+  return <div className="stat-card"><div className="stat-top"><div className={`stat-icon ${tone}`}>{icon}</div></div><div className="stat-label">{label}</div><div className="stat-value">{value}</div><div className="stat-sub">{sub}</div></div>;
 }
 function MetricRow({ label, value }: { label: string; value: ReactNode }) {
   return <div className="metric-row"><span>{label}</span><b>{value}</b></div>;
@@ -648,7 +720,7 @@ function ExperimentTable({ experiments, onSelect }: { experiments: Experiment[];
   return <div className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>EVALUATION</th><th>WORKLOAD</th><th>STRATEGIES</th><th>STATUS</th><th>CREATED</th><th></th></tr></thead><tbody>{experiments.map(e => <tr key={e.id}><td><div className="run-name"><span className="run-icon"><ChartNoAxesCombined size={15} /></span><div><b>{e.name}</b><small>{e.image_ref}</small></div></div></td><td><span className="type-chip">{e.workload}</span></td><td>{e.strategy}</td><td><span className={`status-pill ${e.status === 'COMPLETED' ? 'success' : e.status === 'RUNNING' ? 'running' : 'neutral'}`}><i />{e.status}</span></td><td>{new Date(e.created_at).toLocaleDateString()} <small className="time-inline">{time(e.created_at)}</small></td><td><button className="text-btn" onClick={() => onSelect(e.id)}>View <ArrowUpRight size={13} /></button></td></tr>)}</tbody></table>{experiments.length === 0 && <Empty icon={<ChartNoAxesCombined />} title="No evaluations yet" text="Configure and start an evaluation to see results here." />}</div></div>;
 }
 function TelemetryTable({ samples, isLive = false }: { samples: Sample[]; isLive?: boolean }) {
-  return <div className="panel table-panel telemetry-table"><div className="panel-header"><div><h3>Recent samples</h3><p>{isLive ? <><span className="pulse-dot" style={{ display: 'inline-block', marginRight: 5 }} /> Live Prometheus feed · auto-refreshing every 5 s</> : 'Persisted metrics in timestamp order'}</p></div>{isLive && <span className="mini-label"><span className="green-dot" /> PROMETHEUS LIVE</span>}</div><div className="table-wrap"><table><thead><tr><th>TIME</th><th>CPU</th><th>MEMORY</th><th>LATENCY</th><th>REQ/S</th><th>CONTAINERS</th><th>PROVENANCE</th></tr></thead><tbody>{samples.map(s => <tr key={s.id}><td>{time(s.timestamp)}</td><td>{fmt(s.cpu_percent)}%</td><td>{fmt(s.memory_percent)}%</td><td>{s.latency_ms > 0 ? `${fmt(s.latency_ms)} ms` : '—'}</td><td>{s.request_rate > 0 ? fmt(s.request_rate, 4) : '—'}</td><td>{s.replicas || '—'}</td><td><span className={`source-pill ${s.source === 'SIMULATED_WORKLOAD' ? 'simulated' : s.source === 'PROMETHEUS' ? 'live-prom' : ''}`}>{s.source.replaceAll('_', ' ')}</span></td></tr>)}</tbody></table>{samples.length === 0 && <Empty icon={<Database />} title="No samples available" text="Prometheus scrape starts within 5 seconds of API startup." />}</div></div>;
+  return <div className="panel table-panel telemetry-table"><div className="panel-header"><div><h3>Recent samples</h3><p>{isLive ? 'Prometheus sourced samples · refreshed with the live metrics stream' : 'Persisted metrics in timestamp order'}</p></div>{isLive && <span className="mini-label"><span className="green-dot" /> PROMETHEUS SOURCE</span>}</div><div className="table-wrap"><table><thead><tr><th>TIME</th><th>CPU</th><th>MEMORY</th><th>LATENCY</th><th>REQ/S</th><th>CONTAINERS</th><th>PROVENANCE</th></tr></thead><tbody>{samples.map(s => <tr key={s.id}><td>{time(s.timestamp)}</td><td>{fmt(s.cpu_percent)}%</td><td>{fmt(s.memory_percent)}%</td><td>{s.latency_ms > 0 ? `${fmt(s.latency_ms)} ms` : '—'}</td><td>{s.request_rate > 0 ? fmt(s.request_rate, 4) : '—'}</td><td>{s.replicas || '—'}</td><td><span className={`source-pill ${s.source === 'SIMULATED_WORKLOAD' ? 'simulated' : s.source === 'PROMETHEUS' ? 'live-prom' : ''}`}>{s.source.replaceAll('_', ' ')}</span></td></tr>)}</tbody></table>{samples.length === 0 && <Empty icon={<Database />} title="No samples available" text="Metrics appear here as telemetry is collected." />}</div></div>;
 }
 function Modal({ title, subtitle, onClose, children, wide = false }: { title: string; subtitle: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   return <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}><div className={`modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true"><div className="modal-head"><div><h2>{title}</h2><p>{subtitle}</p></div><button className="icon-btn" onClick={onClose}><X size={18} /></button></div>{children}</div></div>;

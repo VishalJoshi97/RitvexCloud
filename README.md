@@ -1,4 +1,4 @@
-# Cloud-Agnostic Auto-Scaling Strategy Evaluation Platform
+# RitvexCloud — Cloud-Agnostic Auto-Scaling Strategy Evaluation Platform
 
 Runnable project module aligned to the BMSIT&M Phase-2 PDF and designed as an add-on to [AegisCloud](https://github.com/saurav7809/Ageis-Cloud). It evaluates CPU-, trend-, and latency-based replica policies, stores samples and decisions, registers container image references, and exposes a dashboard with REST + Server-Sent Events (SSE).
 
@@ -54,6 +54,24 @@ npm run dev
 ```
 
 Vite proxies `/api` and `/healthz` to `http://localhost:8080` for local development. For a custom API host set `VITE_API_URL` in `.env.local`.
+
+## Run the Expo mobile app
+
+The native React Native app lives in `frontend/mobile`; it uses the same FastAPI backend and does not replace the browser dashboard.
+
+1. Start the API so devices on your network can reach it. For a local Python run, use `uvicorn app:app --reload --host 0.0.0.0 --port 8080` from `backend`. With Docker Compose, the API is already published on port 8080.
+2. Use Node.js 22.13+ for SDK 58. In `frontend/mobile`, install dependencies, align Expo packages, and create your local API URL file:
+
+   ```bash
+   npm install
+   npx expo install --fix
+   cp .env.example .env
+   ```
+
+3. Edit `.env` and set `EXPO_PUBLIC_API_URL` to the API address reachable from the app. Use `http://10.0.2.2:8080` for the standard Android emulator, `http://localhost:8080` for the iOS simulator, or your computer's LAN IP (for example `http://192.168.1.20:8080`) for a physical phone. The phone and computer must be on the same network.
+4. Start Expo with `npx expo start --lan -c` and open the project in the SDK 58 compatible Expo Go app, or run `npm run android` / `npm run ios` with the corresponding native tooling installed.
+
+The mobile app supports sign-in and account creation with the same Terms of Service acceptance required by the API. It includes responsive overview cards, CPU and latency telemetry graphs, image registration, default 60-second spike evaluations, telemetry samples, and scaling events. Its Expo dependencies and commands are isolated from the existing Vite frontend.
 
 ## Workflow
 

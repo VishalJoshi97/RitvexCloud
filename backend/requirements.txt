@@ -4,6 +4,7 @@ pydantic==2.11.4
 psutil==7.0.0
 httpx==0.28.1
 docker>=7.1,<8
+mysql-connector-python>=9.0,<10
 prometheus-fastapi-instrumentator==7.1.0
 kubernetes>=29.0.0,<32
 python-jose[cryptography]>=3.3.0

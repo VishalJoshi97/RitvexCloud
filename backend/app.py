@@ -142,6 +142,36 @@ def init_db() -> None:
         """)
 
 
+def recover_interrupted_experiments() -> None:
+    """Stop containers and close records whose in-process evaluation died on API restart."""
+    with db() as c:
+        interrupted = c.execute(
+            "SELECT id FROM experiments WHERE status IN ('QUEUED','RUNNING')"
+        ).fetchall()
+    if not interrupted:
+        return
+    try:
+        dc = docker.DockerClient(base_url="unix:///var/run/docker.sock", timeout=5)
+        for row in interrupted:
+            for container in dc.containers.list(
+                all=True, filters={"label": f"aegis.experiment={row['id']}"}
+            ):
+                try:
+                    container.remove(force=True)
+                except docker.errors.DockerException:
+                    pass
+        dc.close()
+    except docker.errors.DockerException:
+        pass
+    with db() as c:
+        for row in interrupted:
+            c.execute(
+                "UPDATE experiments SET status='FAILED', completed_at=?, results_json=? "
+                "WHERE id=? AND status IN ('QUEUED','RUNNING')",
+                (now_iso(), json.dumps({"error": "Evaluation was interrupted by an API restart. Start a new evaluation."}), row["id"]),
+            )
+
+
 async def prometheus_scrape_loop():
     """Background task: scrape Prometheus every 5 s and persist samples with source=PROMETHEUS."""
     if not PROMETHEUS_URL:
@@ -198,6 +228,7 @@ async def prometheus_scrape_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    recover_interrupted_experiments()
     if PROMETHEUS_URL:
         asyncio.create_task(prometheus_scrape_loop())
     yield
@@ -232,6 +263,9 @@ class ExperimentCreate(BaseModel):
     target_cpu: float = Field(default=65, ge=10, le=95)
     target_latency: float = Field(default=250, ge=10, le=10000)
     sample_interval_seconds: int = Field(default=2, ge=1, le=10)
+    workload_port: int = Field(default=80, ge=1, le=65535)
+    workload_path: str = Field(default="/", min_length=1, max_length=255)
+    evaluation_mode: Literal["AUTO", "AUTO_HTTP", "LIVE_HTTP", "LIVE_MYSQL", "LIVE_TCP", "LIVE_CPU", "LIVE_CONTAINER", "SIMULATED"] = "AUTO"
 
     @field_validator("max_replicas")
     @classmethod
@@ -442,7 +476,17 @@ def list_experiments():
     for r in rows:
         item = rowdict(r)
         if item.get("results_json"):
-            item["results"] = json.loads(item.pop("results_json"))
+            parsed_results = json.loads(item.pop("results_json"))
+            if item["status"] == "FAILED":
+                item["error"] = parsed_results.get("error", "Workload evaluation failed")
+                item["results"] = None
+            else:
+                for metric in parsed_results.values():
+                    metric.setdefault("target_cpu_percent", item["target_cpu"])
+                    metric.setdefault("target_latency_ms", item["target_latency"])
+                    metric["evaluation_score"] = evaluation_score(
+                        metric, metric["target_cpu_percent"], metric["target_latency_ms"])
+                item["results"] = parsed_results
         else:
             item.pop("results_json", None)
         result.append(item)
@@ -458,6 +502,9 @@ def get_experiment(experiment_id: str):
     item = rowdict(exp)
     item["results"] = json.loads(item["results_json"]) if item["results_json"] else None
     item.pop("results_json", None)
+    if item["status"] == "FAILED" and item["results"]:
+        item["error"] = item["results"].get("error", "Workload evaluation failed")
+        item["results"] = None
     item["samples"] = [rowdict(x) for x in samples]
     item["scaling_events"] = [rowdict(x) for x in events]
     return item
@@ -479,14 +526,44 @@ def choose_replicas(strategy: str, cpu: float, latency: float, rates: list[float
         if cpu > target_cpu * 1.08: desired = max(current + 1, desired)
         elif cpu < target_cpu * .55: desired = min(current - 1, desired)
     elif strategy == "TREND":
-        rising = len(rates) >= 3 and rates[-1] > rates[-2] > rates[-3]
-        falling = len(rates) >= 3 and rates[-1] < rates[-2] < rates[-3]
-        desired = current + (1 if rising and cpu > target_cpu * .70 else -1 if falling and cpu < target_cpu * .85 else 0)
-        reason = "Request-rate trend rising" if desired > current else "Request-rate trend falling" if desired < current else "Request-rate trend stable"
+        rising = len(rates) >= 3 and rates[-1] > rates[-2] * 1.05 and rates[-1] > rates[-3] * 1.15
+        falling = len(rates) >= 3 and rates[-1] < rates[-2] * .90 and rates[-1] < rates[-3] * .85
+        cpu_over_target = cpu > target_cpu
+        latency_over_target = latency > target_latency
+        cpu_has_headroom = cpu < target_cpu * .80
+        latency_has_headroom = latency < target_latency * .80
+        if rising or cpu_over_target or latency_over_target:
+            desired = current + 1
+            if rising:
+                reason = "Request rate is rising; Trend scales ahead of demand"
+            elif cpu_over_target and latency_over_target:
+                reason = f"CPU {cpu:.1f}% and latency {latency:.1f} ms exceed configured targets"
+            elif cpu_over_target:
+                reason = f"CPU {cpu:.1f}% exceeds configured target {target_cpu:.1f}%"
+            else:
+                reason = f"Latency {latency:.1f} ms exceeds configured target {target_latency:.1f} ms"
+        elif falling and cpu_has_headroom and latency_has_headroom:
+            desired = current - 1
+            reason = "Request rate is falling and CPU/latency are below configured targets; scaling down"
+        else:
+            desired = current
+            reason = "Request-rate trend stable; holding within configured CPU and latency targets"
     else:
         desired = current + (1 if latency > target_latency else -1 if latency < target_latency * .55 else 0)
         reason = f"Latency {latency:.1f} ms versus target {target_latency:.1f} ms"
     return max(mn, min(mx, desired)), reason
+
+
+def evaluation_score(metrics: dict, target_cpu: float, target_latency: float) -> float:
+    """Bounded target-relative score; avoids zeroing useful results from one overloaded signal."""
+    cpu_efficiency = min(1.0, max(0.0, target_cpu / max(float(metrics.get("avg_cpu_percent", 0)), 1.0)))
+    stability = 1.0 / (1.0 + max(0, int(metrics.get("scaling_events", 0))) / max(int(metrics.get("samples", 0)), 1))
+    if metrics.get("latency_available", True) is False:
+        score = 100 * (0.65 * cpu_efficiency + 0.35 * stability)
+    else:
+        latency_efficiency = min(1.0, max(0.0, target_latency / max(float(metrics.get("avg_latency_ms", 0)), 1.0)))
+        score = 100 * (0.4 * cpu_efficiency + 0.4 * latency_efficiency + 0.2 * stability)
+    return round(max(0.0, min(100.0, score)), 2)
 
 async def run_experiment(experiment_id: str, config: dict):
     """Simulated controlled workload: clearly marked, not a real cloud cluster."""
@@ -511,7 +588,7 @@ async def run_experiment(experiment_id: str, config: dict):
             cpu = max(4, min(100, rate * 0.72 / max(replica, 1) + jitter + 8))
             latency = max(15, (26 + rate * 1.20 / max(replica, 1) + max(0, cpu - 60) * 6 + (20 if config["workload"] == "SPIKE" and .25 < pct < .65 else 0)))
             memory = max(12, min(96, 24 + replica * 5 + rate * .05))
-            desired, reason = choose_replicas(strategy, cpu, latency, rates, replica,
+            desired, reason = choose_replicas(strategy, cpu, latency, rates + [rate], replica,
                                                config["min_replicas"], config["max_replicas"],
                                                config["target_cpu"], config["target_latency"])
             scaling = None
@@ -539,125 +616,561 @@ async def run_experiment(experiment_id: str, config: dict):
         # Store the same transparent comparison heuristic exposed by the comparison endpoint,
         # so the list/detail UI can render scores without calculating or guessing them client-side.
         row = all_result[strategy]
-        row["evaluation_score"] = round(max(0, min(100, 100 -
-            row["avg_latency_ms"] / max(row["target_latency_ms"], 1) * 35 -
-            row["avg_cpu_percent"] * 0.25 - row["scaling_events"] * 0.7)), 2)
+        row["target_cpu_percent"] = config["target_cpu"]
+        row["evaluation_score"] = evaluation_score(row, config["target_cpu"], config["target_latency"])
     with db() as c:
         c.execute("UPDATE experiments SET status='COMPLETED', completed_at=?, results_json=? WHERE id=?",
                   (now_iso(), json.dumps(all_result), experiment_id))
 
+def _workload_rps(kind: str, pct: float) -> float:
+    """Low, bounded HTTP request rates for the selectable controlled profiles."""
+    import math
+    if kind == "STEADY": return 10.0
+    if kind == "SPIKE": return 3.0 if pct < .25 else (30.0 if pct < .65 else 5.0)
+    if kind == "WAVE": return 3.0 + 22.0 * (0.5 + 0.5 * math.sin(pct * math.tau * 2))
+    return 2.0 + 18.0 * pct
+
+
+_STANDARD_HTTP_ADAPTERS = {
+    "nginx": (80, "/"), "httpd": (80, "/"), "apache": (80, "/"), "caddy": (80, "/"),
+    "nginx-unprivileged": (8080, "/"), "wordpress": (80, "/"),
+    "jenkins": (8080, "/login"), "jenkins-lts": (8080, "/login"),
+    "grafana": (3000, "/api/health"), "grafana-enterprise": (3000, "/api/health"),
+    "prometheus": (9090, "/-/healthy"), "cadvisor": (8080, "/healthz"),
+    "elasticsearch": (9200, "/"), "opensearch": (9200, "/"),
+    "kibana": (5601, "/api/status"), "influxdb": (8086, "/health"),
+    "minio": (9000, "/minio/health/live"), "sonarqube": (9000, "/api/system/status"),
+    "keycloak": (8080, "/health/ready"), "tomcat": (8080, "/"),
+    "traefik": (8080, "/ping"), "consul": (8500, "/v1/status/leader"),
+}
+_STANDARD_TCP_ADAPTERS = {
+    "postgres": 5432, "postgresql": 5432, "redis": 6379, "mongo": 27017, "mongodb": 27017,
+    "rabbitmq": 5672, "kafka": 9092, "zookeeper": 2181, "memcached": 11211,
+    "cassandra": 9042, "mssql": 1433, "mssql-server": 1433, "mariadb": 3306,
+    "oracle-xe": 1521,
+}
+
+
+def _docker_cpu_percent(stats: dict) -> float:
+    cpu = stats.get("cpu_stats", {})
+    precpu = stats.get("precpu_stats", {})
+    usage = cpu.get("cpu_usage", {})
+    previous = precpu.get("cpu_usage", {})
+    cpu_delta = usage.get("total_usage", 0) - previous.get("total_usage", 0)
+    system_delta = cpu.get("system_cpu_usage", 0) - precpu.get("system_cpu_usage", 0)
+    cores = cpu.get("online_cpus") or len(usage.get("percpu_usage", [])) or 1
+    return max(0.0, cpu_delta / system_delta * cores * 100) if system_delta > 0 else 0.0
+
+
+def _docker_container_cpu_percent(container) -> float:
+    """Read two consecutive Docker stats frames; a one-shot stats call has no useful CPU delta."""
+    stream = container.stats(stream=True, decode=True)
+    try:
+        next(stream)
+        current = next(stream)
+        return _docker_cpu_percent(current)
+    finally:
+        stream.close()
+
+
 async def run_experiment_real(experiment_id: str, config: dict):
-    """Live experiment: polls Prometheus for real metrics, then replays each strategy
-    against the identical observation sequence so comparisons are fair."""
+    """Run each policy against its own live Docker workload and apply replica changes."""
+    import math
+    import socket
     import httpx
+
     with db() as c:
         c.execute("UPDATE experiments SET status='RUNNING' WHERE id=?", (experiment_id,))
 
-    duration = config["duration_seconds"]
-    interval = config["sample_interval_seconds"]
-    steps = max(5, min(180, duration // interval))
-
-    # ── Phase 1: collect real Prometheus snapshots ──────────────────────────
-    snapshots: list[dict] = []
-    for _ in range(steps):
-        snap: dict = {"timestamp": now_iso(), "cpu": 0.0, "memory": 0.0,
-                      "latency": 0.0, "rate": 0.0, "containers": 0}
-        try:
-            with httpx.Client(timeout=3.0) as client:
-                for key, query in PROMETHEUS_QUERIES.items():
-                    try:
-                        r = client.get(f"{PROMETHEUS_URL}/api/v1/query", params={"query": query})
-                        r.raise_for_status()
-                        result = r.json().get("data", {}).get("result", [])
-                        nums = [float(item["value"][1]) for item in result
-                                if len(item.get("value", [])) > 1
-                                and item["value"][1] not in ("NaN", "+Inf", "-Inf")]
-                        val = round(sum(nums) / len(nums), 3) if nums else None
-                        if   key == "cpu_percent":        snap["cpu"]        = round(val or 0.0, 2)
-                        elif key == "memory_percent":     snap["memory"]     = round(val or 0.0, 2)
-                        elif key == "p95_latency_ms":     snap["latency"]    = round(val or 0.0, 2)
-                        elif key == "request_rate":       snap["rate"]       = round(val or 0.0, 4)
-                        elif key == "running_containers": snap["containers"] = int(val or 0)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        snapshots.append(snap)
-        await asyncio.sleep(interval)
-
-    # ── Phase 2: replay each strategy against the same observations ──────────
+    dc = None
+    active: list = []
     all_result: dict = {}
-    for strategy in config["strategies"]:
-        replica = config["min_replicas"]
-        rates: list[float] = []
-        cpu_vals, mem_vals, lat_vals, rep_vals = [], [], [], []
-        for snap in snapshots:
-            cpu, memory, latency, rate = snap["cpu"], snap["memory"], snap["latency"], snap["rate"]
-            rates.append(rate)
-            desired, reason = choose_replicas(
-                strategy, cpu, latency, rates, replica,
-                config["min_replicas"], config["max_replicas"],
-                config["target_cpu"], config["target_latency"])
-            scaling = None
-            if desired != replica:
-                scaling = "SCALE_UP" if desired > replica else "SCALE_DOWN"
-                with db() as c:
-                    c.execute("INSERT INTO scaling_events(experiment_id,timestamp,strategy,"
-                              "previous_replicas,desired_replicas,reason,source) VALUES(?,?,?,?,?,?,?)",
-                              (experiment_id, snap["timestamp"], strategy, replica, desired, reason, "PROMETHEUS"))
-                replica = desired
-            with db() as c:
-                c.execute("INSERT INTO samples(experiment_id,timestamp,cpu_percent,memory_percent,"
-                          "latency_ms,request_rate,replicas,scaling_event,source,note) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                          (experiment_id, snap["timestamp"], cpu, memory, latency, rate,
-                           replica, scaling, "PROMETHEUS", f"{strategy} policy; live Prometheus observation"))
-            cpu_vals.append(cpu); mem_vals.append(memory); lat_vals.append(latency); rep_vals.append(replica)
+    evaluation_mode = config.get("evaluation_mode", "LIVE_HTTP")
+    source = ("DOCKER_CPU_BENCHMARK" if evaluation_mode == "LIVE_CPU" else
+              "DOCKER_CONTAINER_WORKLOAD" if evaluation_mode == "LIVE_CONTAINER" else "DOCKER_WORKLOAD")
+    try:
+        dc = docker.DockerClient(base_url="unix:///var/run/docker.sock", timeout=10)
+        dc.ping()
+        with db() as c:
+            exp = c.execute("SELECT image_ref FROM experiments WHERE id=?", (experiment_id,)).fetchone()
+        image_ref = exp["image_ref"]
+        mysql_password = f"aegis-{uuid.uuid4().hex}"
+        mysql_database = "aegis_evaluation"
+        if evaluation_mode == "LIVE_MYSQL":
+            import mysql.connector
+        image_ports = []
+        if evaluation_mode == "AUTO_HTTP":
+            try:
+                image_config = dc.images.get(image_ref).attrs.get("Config", {})
+                image_ports = sorted({int(key.split("/", 1)[0]) for key in (image_config.get("ExposedPorts") or {})
+                                      if key.split("/", 1)[0].isdigit()})
+            except docker.errors.DockerException:
+                pass
+        common_http_ports = [80, 8080, 8000, 3000, 5000, 5001, 8081, 8888, 9000, 443]
+        configured_port = config["workload_port"]
+        candidate_ports = list(dict.fromkeys(
+            ([configured_port] if configured_port != 80 else []) + image_ports + [configured_port] + common_http_ports
+        ))
+        runtime_http = {"port": configured_port, "path": config["workload_path"]}
+        api_gateway = None
+        try:
+            api_container = dc.containers.get(socket.gethostname())
+            api_network_settings = api_container.attrs.get("NetworkSettings", {})
+            api_networks = api_network_settings.get("Networks", {})
+            networks = list(api_networks)
+            api_gateway = next((item.get("Gateway") for item in api_networks.values() if item.get("Gateway")), None)
+        except docker.errors.DockerException:
+            networks = []
+        network_name = networks[0] if networks else None
 
-        if cpu_vals:
-            all_result[strategy] = {
-                "samples": len(cpu_vals),
-                "avg_cpu_percent":    round(sum(cpu_vals) / len(cpu_vals), 2),
-                "avg_memory_percent": round(sum(mem_vals) / len(mem_vals), 2),
-                "avg_latency_ms":     round(sum(lat_vals) / len(lat_vals), 2),
-                "p95_latency_ms":     round(sorted(lat_vals)[min(len(lat_vals) - 1, int(len(lat_vals) * .95))], 2),
-                "avg_replicas":       round(sum(rep_vals) / len(rep_vals), 2),
-                "max_replicas_used":  max(rep_vals),
-                "scaling_events":     sum(1 for a, b in zip(rep_vals, rep_vals[1:]) if a != b),
-                "target_latency_ms":  config["target_latency"],
-                "source": "PROMETHEUS",
-            }
-            row = all_result[strategy]
-            row["evaluation_score"] = round(max(0, min(100, 100 -
-                row["avg_latency_ms"] / max(row["target_latency_ms"], 1) * 35 -
-                row["avg_cpu_percent"] * 0.25 - row["scaling_events"] * 0.7)), 2)
+        interval = config["sample_interval_seconds"]
+        experiment_deadline = config.get("_deadline_monotonic", time.monotonic() + config["duration_seconds"])
+        # Leave room before the hard deadline to stop and remove the last replicas.
+        cleanup_reserve = min(8.0, max(3.0, float(config["max_replicas"]) * 1.5))
+        workload_deadline = experiment_deadline - cleanup_reserve
+        strategy_duration = config["duration_seconds"] / max(len(config["strategies"]), 1)
+        steps = max(1, min(3600, math.ceil(strategy_duration / interval)))
+        path = config["workload_path"] if config["workload_path"].startswith("/") else f"/{config['workload_path']}"
 
-    with db() as c:
-        c.execute("UPDATE experiments SET status='COMPLETED', completed_at=?, results_json=? WHERE id=?",
-                  (now_iso(), json.dumps(all_result), experiment_id))
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            for strategy in config["strategies"]:
+                replica = config["min_replicas"]
+                rates: list[float] = []
+                cpu_vals, mem_vals, lat_vals, rep_vals = [], [], [], []
+                scaling_events = 0
+                strategy_containers: list = []
+
+                def start_replica(index: int):
+                    name = f"aegis-{experiment_id[:8]}-{strategy.lower()}-{index}"
+                    kwargs = {"name": name, "detach": True, "labels": {
+                        "aegis.experiment": experiment_id, "aegis.strategy": strategy}}
+                    if evaluation_mode == "LIVE_MYSQL":
+                        kwargs["environment"] = {
+                            "MYSQL_ROOT_PASSWORD": mysql_password,
+                            "MYSQL_ROOT_HOST": "%",
+                            "MYSQL_DATABASE": mysql_database,
+                        }
+                    elif evaluation_mode == "LIVE_CPU":
+                        # Keep a minimal Linux base image alive; each sample executes measured CPU work inside it.
+                        kwargs["entrypoint"] = ["/bin/sh", "-c"]
+                        kwargs["command"] = ["while :; do sleep 3600; done"]
+                    if network_name:
+                        kwargs["network"] = network_name
+                    else:
+                        ports_to_publish = candidate_ports if evaluation_mode == "AUTO_HTTP" else [config["workload_port"]]
+                        kwargs["ports"] = {f"{port}/tcp": None for port in ports_to_publish}
+                    container = dc.containers.run(image_ref, **kwargs)
+                    active.append(container)
+                    return container
+
+                def endpoint(container, port=None, request_path=None):
+                    service_port = port or runtime_http["port"]
+                    service_path = request_path or runtime_http["path"]
+                    host, published_port = container_host_port(container, service_port)
+                    return f"http://{host}:{published_port}{service_path}"
+
+                def container_host_port(container, service_port=None):
+                    service_port = service_port or runtime_http["port"]
+                    if network_name:
+                        host = container.name
+                        port = service_port
+                    else:
+                        container.reload()
+                        bindings = container.attrs["NetworkSettings"]["Ports"].get(f"{service_port}/tcp") or []
+                        if not bindings:
+                            raise RuntimeError(f"Docker did not publish port {service_port}/tcp for {container.name}")
+                        binding = bindings[0]
+                        host, port = binding["HostIp"], binding["HostPort"]
+                        if host in ("0.0.0.0", "::", ""):
+                            host = api_gateway or "127.0.0.1"
+                    return host, int(port)
+
+                async def wait_ready(containers):
+                    nonlocal evaluation_mode, source
+                    startup_timeout = 120 if evaluation_mode in {"LIVE_MYSQL"} or "jenkins" in image_ref.lower() else (15 if evaluation_mode == "AUTO_HTTP" and not image_ports else 45)
+                    startup_started = time.monotonic()
+                    deadline = min(startup_started + startup_timeout, workload_deadline)
+                    paths = [path]
+                    if evaluation_mode == "AUTO_HTTP":
+                        paths.extend(["/", "/login", "/health", "/healthz", "/ready", "/readyz", "/api/health", "/status", "/-/healthy", "/metrics"])
+                    paths = list(dict.fromkeys(paths))
+                    probe_targets = [(service_port, request_path)
+                                     for service_port in (candidate_ports if evaluation_mode == "AUTO_HTTP" else [config["workload_port"]])
+                                     for request_path in paths]
+                    last_mysql_error = None
+                    while time.monotonic() < deadline:
+                        for container in containers:
+                            container.reload()
+                            if container.status in {"exited", "dead"}:
+                                logs = container.logs(tail=30).decode("utf-8", "replace")[-1200:]
+                                exit_code = container.attrs.get("State", {}).get("ExitCode")
+                                if evaluation_mode == "AUTO_HTTP" and exit_code == 0:
+                                    # CLI/base images commonly exit successfully by default. If
+                                    # they expose no running service, run the same image as a
+                                    # shell-backed CPU/container workload instead of failing.
+                                    evaluation_mode = "LIVE_CPU"
+                                    source = "DOCKER_CPU_BENCHMARK"
+                                    with db() as c:
+                                        c.execute("UPDATE experiments SET source=? WHERE id=?", (source, experiment_id))
+                                    for i, stopped in enumerate(list(containers)):
+                                        try: stopped.remove(force=True)
+                                        except docker.errors.DockerException: pass
+                                        if stopped in active: active.remove(stopped)
+                                        try:
+                                            containers[i] = start_replica(i)
+                                        except docker.errors.DockerException as exc:
+                                            raise RuntimeError(f"{image_ref} exits by default and has no usable /bin/sh CPU worker. Choose Controlled simulation or configure its service protocol. {exc}") from exc
+                                    return
+                                raise RuntimeError(f"{strategy} container exited during startup (exit {container.attrs.get('State', {}).get('ExitCode')}). Container log: {logs}")
+                        if all(c.status == "running" for c in containers):
+                            if evaluation_mode in {"LIVE_CPU", "LIVE_CONTAINER"}:
+                                return
+                            if evaluation_mode == "LIVE_TCP":
+                                async def tcp_ready(container):
+                                    host, port = container_host_port(container)
+                                    try:
+                                        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1.0)
+                                        writer.close()
+                                        await writer.wait_closed()
+                                        return True
+                                    except (OSError, asyncio.TimeoutError):
+                                        return False
+                                if all(await asyncio.gather(*(tcp_ready(c) for c in containers))):
+                                    return
+                            if evaluation_mode == "LIVE_MYSQL":
+                                def check_mysql(container):
+                                    conn = mysql.connector.connect(
+                                        host=container_host_port(container)[0],
+                                        port=config["workload_port"], user="root", password=mysql_password,
+                                        database=mysql_database, connection_timeout=3)
+                                    try:
+                                        cur = conn.cursor()
+                                        cur.execute("CREATE TABLE IF NOT EXISTS workload_probe (id BIGINT AUTO_INCREMENT PRIMARY KEY, value VARCHAR(64) NOT NULL)")
+                                        conn.commit()
+                                        cur.close()
+                                    finally:
+                                        conn.close()
+                                checks = await asyncio.gather(*(asyncio.to_thread(check_mysql, c) for c in containers), return_exceptions=True)
+                                if all(not isinstance(r, Exception) for r in checks):
+                                    return
+                                last_mysql_error = next((str(r) for r in checks if isinstance(r, Exception)), None)
+                            else:
+                                checks = await asyncio.gather(*(
+                                    client.get(endpoint(c, service_port, request_path), timeout=0.75, follow_redirects=True)
+                                    for service_port, request_path in probe_targets for c in containers
+                                ), return_exceptions=True)
+                                for target_index, (service_port, request_path) in enumerate(probe_targets):
+                                    begin = target_index * len(containers)
+                                    outcomes = checks[begin:begin + len(containers)]
+                                    if all(not isinstance(r, Exception) and r.status_code < 400 for r in outcomes):
+                                        runtime_http.update({"port": service_port, "path": request_path})
+                                        return
+                                # Unknown EXPOSE ports can belong to a raw TCP service.
+                                # Try HTTP first, then select TCP once the service has had
+                                # time to finish its normal startup.
+                                if image_ports and time.monotonic() - startup_started >= 5:
+                                    for service_port in image_ports:
+                                        async def tcp_ready_at(container):
+                                            host, published_port = container_host_port(container, service_port)
+                                            try:
+                                                reader, writer = await asyncio.wait_for(
+                                                    asyncio.open_connection(host, published_port), timeout=1.0)
+                                                writer.close()
+                                                await writer.wait_closed()
+                                                return True
+                                            except (OSError, asyncio.TimeoutError):
+                                                return False
+                                        if all(await asyncio.gather(*(tcp_ready_at(c) for c in containers))):
+                                            evaluation_mode = "LIVE_TCP"
+                                            config["workload_port"] = service_port
+                                            runtime_http.update({"port": service_port, "path": "/"})
+                                            source = "DOCKER_WORKLOAD"
+                                            return
+                        await asyncio.sleep(1.0 if evaluation_mode == "AUTO_HTTP" else .5)
+                        for c in containers:
+                            c.reload()
+                    if time.monotonic() >= workload_deadline:
+                        raise RuntimeError(f"{image_ref} did not become ready within the selected {config['duration_seconds']} second total evaluation limit")
+                    if evaluation_mode == "LIVE_MYSQL":
+                        logs = " | ".join(c.logs(tail=20).decode("utf-8", "replace")[-500:] for c in containers)
+                        raise RuntimeError(f"{strategy} MySQL image did not become ready on port {config['workload_port']} after {startup_timeout}s. Last connection error: {last_mysql_error or 'no MySQL response'}. Container logs: {logs}")
+                    if evaluation_mode == "LIVE_TCP":
+                        raise RuntimeError(f"{strategy} service image did not accept TCP connections on port {config['workload_port']} within {startup_timeout}s. Check the image, port, and required startup configuration.")
+                    if evaluation_mode == "AUTO_HTTP":
+                        if all(c.status == "running" for c in containers):
+                            # Keep no-port workers useful: collect their real container metrics without claiming HTTP latency.
+                            evaluation_mode = "LIVE_CONTAINER"
+                            source = "DOCKER_CONTAINER_WORKLOAD"
+                            with db() as c:
+                                c.execute("UPDATE experiments SET source=? WHERE id=?", (source, experiment_id))
+                            return
+                        attempted_ports = ", ".join(str(port) for port in candidate_ports)
+                        attempted_paths = ", ".join(paths)
+                        raise RuntimeError(f"{strategy} image did not respond successfully to HTTP GET on detected/configured ports [{attempted_ports}] at paths [{attempted_paths}]. For a custom image, expose its HTTP port and provide a GET health path, or enter the port/path manually. Use Controlled simulation for non-HTTP or CPU-only images.")
+                    raise RuntimeError(f"{strategy} workload image did not serve HTTP on port {config['workload_port']}{path}. Check that this GET endpoint is reachable without authentication, or use Controlled simulation.")
+
+                try:
+                    strategy_containers = [start_replica(i) for i in range(replica)]
+                    await wait_ready(strategy_containers)
+                    # Duration is the actual measurement window for this strategy. Work,
+                    # Docker stats, and interval waits may not extend it by another full sample.
+                    strategy_started_at = time.monotonic()
+                    strategy_deadline = min(workload_deadline, time.monotonic() + strategy_duration)
+
+                    for step in range(steps):
+                        remaining = strategy_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        pct = min(1.0, (strategy_duration - remaining) / strategy_duration)
+                        requested_rps = _workload_rps(config["workload"], pct)
+                        request_count = 0 if evaluation_mode == "LIVE_CONTAINER" else max(1, round(requested_rps * min(interval, remaining)))
+                        started = time.perf_counter()
+                        latencies: list[float] = []
+                        semaphore = asyncio.Semaphore(100)
+                        cpu_samples = asyncio.gather(*(
+                            asyncio.to_thread(_docker_container_cpu_percent, c) for c in strategy_containers
+                        ))
+
+                        async def send_request(index: int):
+                            scheduled_at = started + index / max(requested_rps, 0.1)
+                            wait = scheduled_at - time.perf_counter()
+                            if wait > 0:
+                                await asyncio.sleep(wait)
+                            async with semaphore:
+                                begin = time.perf_counter()
+                                target_container = strategy_containers[index % len(strategy_containers)]
+                                if evaluation_mode == "LIVE_MYSQL":
+                                    def query_mysql():
+                                        host, port = container_host_port(target_container)
+                                        conn = mysql.connector.connect(host=host, port=port, user="root",
+                                            password=mysql_password, database=mysql_database, connection_timeout=3)
+                                        try:
+                                            cur = conn.cursor()
+                                            cur.execute("INSERT INTO workload_probe(value) VALUES(%s)", (strategy,))
+                                            cur.execute("SELECT COUNT(*) FROM workload_probe")
+                                            cur.fetchone()
+                                            conn.commit()
+                                            cur.close()
+                                        finally:
+                                            conn.close()
+                                    await asyncio.to_thread(query_mysql)
+                                elif evaluation_mode == "LIVE_CPU":
+                                    def run_cpu_task():
+                                        result = target_container.exec_run(
+                                            ["sh", "-c", "i=0; while [ $i -lt 50000 ]; do i=$((i+1)); done"],
+                                            stdout=True, stderr=True)
+                                        if result.exit_code != 0:
+                                            raise RuntimeError(f"CPU benchmark command exited with code {result.exit_code}")
+                                    await asyncio.to_thread(run_cpu_task)
+                                elif evaluation_mode == "LIVE_TCP":
+                                    host, port = container_host_port(target_container)
+                                    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3.0)
+                                    writer.close()
+                                    await writer.wait_closed()
+                                else:
+                                    response = await client.get(endpoint(target_container))
+                                    response.raise_for_status()
+                                latencies.append((time.perf_counter() - begin) * 1000)
+
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.gather(
+                                    asyncio.gather(*(send_request(i) for i in range(request_count))),
+                                    cpu_samples,
+                                ),
+                                timeout=max(0.1, strategy_deadline - time.monotonic()),
+                            )
+                        except asyncio.TimeoutError:
+                            if not cpu_vals:
+                                raise RuntimeError(f"{strategy} workload exceeded its {strategy_duration:.1f} second measurement share before the first sample completed")
+                            break
+                        measured_cpu = await cpu_samples
+                        elapsed = max(time.perf_counter() - started, interval)
+                        rate = len(latencies) / elapsed
+
+                        try:
+                            stats = await asyncio.wait_for(
+                                asyncio.gather(*(asyncio.to_thread(c.stats, stream=False) for c in strategy_containers)),
+                                timeout=max(0.1, strategy_deadline - time.monotonic()),
+                            )
+                        except asyncio.TimeoutError:
+                            # The measurement window is strict; don't turn a last stats call
+                            # that crosses its deadline into a failed evaluation.
+                            if cpu_vals:
+                                break
+                            raise RuntimeError(f"{strategy} could not collect its first Docker stats sample within the selected duration") from None
+                        cpu = sum(measured_cpu) / len(measured_cpu)
+                        memories = []
+                        for s in stats:
+                            mem = s.get("memory_stats", {})
+                            usage = mem.get("usage", 0) - mem.get("stats", {}).get("cache", 0)
+                            limit = mem.get("limit", 0)
+                            memories.append(usage / limit * 100 if limit else 0.0)
+                        memory = sum(memories) / len(memories)
+                        ordered = sorted(latencies)
+                        latency = (ordered[min(len(ordered) - 1, math.ceil(len(ordered) * .95) - 1)]
+                                   if ordered else 0.0)
+                        timestamp = now_iso()
+                        measured_replicas = replica
+                        desired, reason = choose_replicas(
+                            strategy, cpu, latency, rates + [rate], replica,
+                            config["min_replicas"], config["max_replicas"],
+                            config["target_cpu"], config["target_latency"])
+                        scaling = None
+                        old_replica = replica
+                        if desired != replica and step + 1 < steps and time.monotonic() + 2 < min(strategy_deadline, workload_deadline):
+                            scaling = "SCALE_UP" if desired > replica else "SCALE_DOWN"
+                            if desired > replica:
+                                new_containers = [start_replica(i) for i in range(replica, desired)]
+                                await wait_ready(new_containers)
+                                strategy_containers.extend(new_containers)
+                            else:
+                                removed = strategy_containers[desired:]
+                                strategy_containers = strategy_containers[:desired]
+                                for container in removed:
+                                    container.remove(force=True)
+                                    if container in active: active.remove(container)
+                            replica = desired
+                            scaling_events += 1
+                            with db() as c:
+                                c.execute("INSERT INTO scaling_events(experiment_id,timestamp,strategy,previous_replicas,desired_replicas,reason,source) VALUES(?,?,?,?,?,?,?)",
+                                          (experiment_id, timestamp, strategy, old_replica, desired, reason, source))
+
+                        with db() as c:
+                            c.execute("INSERT INTO samples(experiment_id,timestamp,cpu_percent,memory_percent,latency_ms,request_rate,replicas,scaling_event,source,note) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                      (experiment_id, timestamp, round(cpu, 2), round(memory, 2), round(latency, 2), round(rate, 3), measured_replicas, scaling, source,
+                        f"{strategy} policy; independent {evaluation_mode} workload measured from {image_ref}"))
+                        cpu_vals.append(cpu); mem_vals.append(memory); lat_vals.append(latency); rep_vals.append(measured_replicas); rates.append(rate)
+                        if step + 1 < steps and time.monotonic() < strategy_deadline:
+                            await asyncio.sleep(min(max(0.0, interval - elapsed), strategy_deadline - time.monotonic()))
+
+                    if not cpu_vals:
+                        raise RuntimeError(f"{strategy} workload produced no complete samples within its {strategy_duration:.1f} second measurement share")
+
+                    row = {
+                        "samples": len(cpu_vals), "avg_cpu_percent": round(sum(cpu_vals) / len(cpu_vals), 2),
+                        "avg_memory_percent": round(sum(mem_vals) / len(mem_vals), 2),
+                        "avg_latency_ms": round(sum(lat_vals) / len(lat_vals), 2),
+                        "p95_latency_ms": round(sorted(lat_vals)[min(len(lat_vals) - 1, math.ceil(len(lat_vals) * .95) - 1)], 2),
+                        "avg_replicas": round(sum(rep_vals) / len(rep_vals), 2), "max_replicas_used": max(rep_vals),
+                        "scaling_events": scaling_events,
+                        "measurement_duration_seconds": round(max(0.0, min(time.monotonic(), strategy_deadline) - strategy_started_at), 2),
+                        "target_latency_ms": config["target_latency"], "source": source,
+                        "target_cpu_percent": config["target_cpu"],
+                        "latency_available": evaluation_mode != "LIVE_CONTAINER",
+                        "workload_mode": evaluation_mode,
+                    }
+                    row["evaluation_score"] = evaluation_score(row, config["target_cpu"], config["target_latency"])
+                    all_result[strategy] = row
+                finally:
+                    cleanup = list(strategy_containers)
+                    if cleanup:
+                        await asyncio.gather(*(
+                            asyncio.to_thread(container.remove, force=True) for container in cleanup
+                        ), return_exceptions=True)
+                    for container in cleanup:
+                        if container in active: active.remove(container)
+
+        with db() as c:
+            c.execute("UPDATE experiments SET status='COMPLETED', completed_at=?, results_json=? WHERE id=?",
+                      (now_iso(), json.dumps(all_result), experiment_id))
+    except Exception as exc:
+        cleanup = list(active)
+        if cleanup:
+            await asyncio.gather(*(
+                asyncio.to_thread(container.remove, force=True) for container in cleanup
+            ), return_exceptions=True)
+        active.clear()
+        with db() as c:
+            c.execute("UPDATE experiments SET status='FAILED', completed_at=?, results_json=? WHERE id=?",
+                      (now_iso(), json.dumps({"error": str(exc) or type(exc).__name__}), experiment_id))
+    finally:
+        # A failed/cancelled strategy must never leave its evaluation containers behind.
+        cleanup = list(active)
+        if cleanup:
+            await asyncio.gather(*(
+                asyncio.to_thread(container.remove, force=True) for container in cleanup
+            ), return_exceptions=True)
+        if dc:
+            dc.close()
 
 
 @app.post("/api/v1/experiments", status_code=202)
 async def create_experiment(payload: ExperimentCreate):
+    request_started = time.monotonic()
     if not payload.strategies:
         raise HTTPException(422, "Select at least one scaling strategy")
-    src = "PROMETHEUS" if PROMETHEUS_URL else "SIMULATED_WORKLOAD"
+    docker_available = False
+    detected_exposed_ports: list[int] = []
+    try:
+        dc = docker.DockerClient(base_url="unix:///var/run/docker.sock", timeout=3)
+        docker_available = bool(dc.ping())
+        try:
+            image_config = dc.images.get(payload.image_ref).attrs.get("Config", {})
+            detected_exposed_ports = sorted({
+                int(key.split("/", 1)[0])
+                for key in (image_config.get("ExposedPorts") or {})
+                if key.split("/", 1)[0].isdigit()
+            })
+        except docker.errors.DockerException:
+            # An unpulled image can still use a built-in name adapter or manual config.
+            pass
+        dc.close()
+    except Exception:
+        docker_available = False
+    image_name = payload.image_ref.rsplit("/", 1)[-1].split("@", 1)[0].split(":", 1)[0].lower()
+    cfg = payload.model_dump()
+    if payload.evaluation_mode == "AUTO":
+        if image_name in {"mysql", "mariadb"}:
+            cfg["evaluation_mode"] = "LIVE_MYSQL"
+            if cfg["workload_port"] == 80:
+                cfg["workload_port"] = 3306
+        elif image_name in _STANDARD_TCP_ADAPTERS:
+            cfg["evaluation_mode"] = "LIVE_TCP"
+            if cfg["workload_port"] == 80: cfg["workload_port"] = _STANDARD_TCP_ADAPTERS[image_name]
+        elif image_name in _STANDARD_HTTP_ADAPTERS:
+            cfg["evaluation_mode"] = "LIVE_HTTP"
+            if cfg["workload_port"] == 80 and cfg["workload_path"] == "/":
+                cfg["workload_port"], cfg["workload_path"] = _STANDARD_HTTP_ADAPTERS[image_name]
+        elif image_name in {"ubuntu", "debian", "alpine", "python", "node", "eclipse-temurin"}:
+            cfg["evaluation_mode"] = "LIVE_CPU"
+        elif detected_exposed_ports:
+            # Probe every image-declared port for HTTP first. If it is a raw TCP
+            # service, the runtime adapter falls back to measured TCP connections.
+            cfg["evaluation_mode"] = "AUTO_HTTP"
+            cfg["workload_port"] = detected_exposed_ports[0]
+        else:
+            cfg["evaluation_mode"] = "AUTO_HTTP"
+        if not docker_available:
+            cfg["evaluation_mode"] = "SIMULATED"
+    elif cfg["evaluation_mode"] == "LIVE_MYSQL" and cfg["workload_port"] == 80:
+        # Make the common untouched HTTP default safe when users explicitly select SQL mode.
+        cfg["workload_port"] = 3306
+    if cfg["evaluation_mode"] in {"LIVE_HTTP", "LIVE_MYSQL", "LIVE_TCP", "LIVE_CPU", "LIVE_CONTAINER"} and not docker_available:
+        raise HTTPException(503, "Live workload evaluation requires access to the Docker engine")
+    use_docker = docker_available and cfg["evaluation_mode"] != "SIMULATED"
+    src = ("DOCKER_CPU_BENCHMARK" if cfg["evaluation_mode"] == "LIVE_CPU" else
+           "DOCKER_CONTAINER_WORKLOAD" if cfg["evaluation_mode"] == "LIVE_CONTAINER" else
+           "DOCKER_WORKLOAD" if use_docker else "SIMULATED_WORKLOAD")
     with db() as c:
         registered = c.execute("SELECT id FROM images WHERE image_ref=?", (payload.image_ref,)).fetchone()
         if not registered:
             raise HTTPException(400, "Register the container image before creating an experiment")
         eid = str(uuid.uuid4())
-        cfg = payload.model_dump()
         base_strategy = ",".join(cfg["strategies"])
         c.execute("INSERT INTO experiments(id,name,image_ref,strategy,workload,duration_seconds,min_replicas,max_replicas,target_cpu,target_latency,status,source,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (eid, cfg["name"], cfg["image_ref"], base_strategy, cfg["workload"], cfg["duration_seconds"],
                    cfg["min_replicas"], cfg["max_replicas"], cfg["target_cpu"], cfg["target_latency"],
                    "QUEUED", src, now_iso()))
-    if PROMETHEUS_URL:
+    # Carry the request-start deadline into the background runner so queueing,
+    # image inspection, startup, and all strategies share the selected wall time.
+    cfg["_deadline_monotonic"] = request_started + cfg["duration_seconds"]
+    if use_docker:
         asyncio.create_task(run_experiment_real(eid, cfg))
     else:
         asyncio.create_task(run_experiment(eid, cfg))
-    msg = ("Experiment queued using live Prometheus metrics. Samples will stream in real time."
-           if PROMETHEUS_URL else
+    msg = (f"Experiment queued in {cfg['evaluation_mode']} mode. Each strategy will run its own Docker workload; scaling and container metrics are measured during that run."
+           if use_docker else
            "Experiment queued. Samples and strategy results will appear as they are collected.")
     return {"id": eid, "status": "QUEUED", "source": src, "message": msg}
 
@@ -693,16 +1206,19 @@ def list_scaling_events(experiment_id: Optional[str] = None, limit: int = Query(
 @app.get("/api/v1/experiments/{experiment_id}/compare")
 def compare_experiment(experiment_id: str):
     with db() as c:
-        row = c.execute("SELECT results_json,status FROM experiments WHERE id=?", (experiment_id,)).fetchone()
+        row = c.execute("SELECT results_json,status,target_cpu,target_latency FROM experiments WHERE id=?", (experiment_id,)).fetchone()
     if not row: raise HTTPException(404, "Experiment not found")
     if row["status"] != "COMPLETED": return {"status": row["status"], "strategies": []}
     results = json.loads(row["results_json"])
-    def score(x):
-        # Transparent objective score (0-100); not a measured benchmark. Lower latency/cpu/events is preferred.
-        return round(max(0, min(100, 100 - x["avg_latency_ms"] / max(x["target_latency_ms"], 1) * 35 - x["avg_cpu_percent"] * .25 - x["scaling_events"] * .7)), 2)
-    ranked = sorted([{"strategy": k, **v, "evaluation_score": score(v)} for k,v in results.items()], key=lambda x:x["evaluation_score"], reverse=True)
+    ranked = sorted([{"strategy": k, **v,
+                      "target_cpu_percent": v.get("target_cpu_percent", row["target_cpu"]),
+                      "evaluation_score": evaluation_score(v, v.get("target_cpu_percent", row["target_cpu"]),
+                                                           v.get("target_latency_ms", row["target_latency"]))}
+                     for k,v in results.items()], key=lambda x:x["evaluation_score"], reverse=True)
     derived_source = next(iter(results.values()), {}).get("source", "SIMULATED_WORKLOAD")
-    return {"experiment_id": experiment_id, "status": row["status"], "source": derived_source, "score_formula": "100 - 35*(avg_latency/latency_target) - 0.25*avg_cpu - 0.7*scaling_events; clamped 0..100", "strategies": ranked}
+    return {"experiment_id": experiment_id, "status": row["status"], "source": derived_source,
+            "score_formula": "40% CPU target efficiency + 40% latency target efficiency + 20% scaling stability; each component is bounded 0–100",
+            "strategies": ranked}
 
 @app.get("/api/v1/stream")
 async def stream():
@@ -730,21 +1246,25 @@ def infrastructure_status():
     import httpx
     containers = []
     docker_connected = False
+    docker_error = None
     try:
         dc = docker.DockerClient(base_url="unix:///var/run/docker.sock", timeout=5)
         dc.ping()
         for c in dc.containers.list():
+            config_image = c.attrs.get("Config", {}).get("Image") or "unknown image"
             containers.append({
                 "id": c.short_id,
                 "name": c.name,
-                "image": c.image.tags[0] if c.image.tags else c.image.short_id,
+                # Resolving c.image can throw ImageNotFound for containers created from
+                # BuildKit image IDs. Use the image reference stored on the container.
+                "image": config_image,
                 "status": c.status,
                 "health": c.attrs.get("State", {}).get("Health", {}).get("Status", "none"),
             })
         docker_connected = True
         dc.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        docker_error = str(exc)
 
     prom_healthy = False
     if PROMETHEUS_URL:
@@ -765,7 +1285,7 @@ def infrastructure_status():
 
     return {
         "timestamp": now_iso(),
-        "docker":     {"connected": docker_connected, "containers": containers, "count": len(containers)},
+        "docker":     {"connected": docker_connected, "containers": containers, "count": len(containers), "error": docker_error},
         "prometheus": {"configured": bool(PROMETHEUS_URL), "healthy": prom_healthy, "url": PROMETHEUS_URL or None},
         "grafana":    {"healthy": grafana_healthy, "external_url": grafana_external},
         "kubernetes": {"connected": _get_workload_replicas()[1] in ("kubernetes", "kubectl"),
@@ -775,8 +1295,25 @@ def infrastructure_status():
 
 @app.get("/api/v1/infrastructure/recommendations")
 def infrastructure_recommendations():
-    """Accurate HPA-style recommendations using full metric history for TREND detection."""
+    """Evaluate live Prometheus metrics using the newest experiment's policy settings."""
     import httpx
+    with db() as c:
+        latest = c.execute(
+            "SELECT id,name,strategy,min_replicas,max_replicas,target_cpu,target_latency,status,created_at "
+            "FROM experiments ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
+        history_rows = c.execute(
+            "SELECT request_rate FROM samples WHERE source='PROMETHEUS' "
+            "ORDER BY id DESC LIMIT 12"
+        ).fetchall()
+    if latest:
+        config = rowdict(latest)
+        strategies = [s.strip().upper() for s in config["strategy"].split(",") if s.strip().upper() in STRATEGIES]
+        mn, mx = int(config["min_replicas"]), int(config["max_replicas"])
+        target_cpu, target_latency = float(config["target_cpu"]), float(config["target_latency"])
+    else:
+        config = None
+        strategies, mn, mx, target_cpu, target_latency = list(STRATEGIES), 1, 20, 65.0, 250.0
     if not PROMETHEUS_URL:
         raise HTTPException(503, "Prometheus not configured")
     values: dict = {}
@@ -806,17 +1343,21 @@ def infrastructure_recommendations():
     # Build rate history from rolling window for accurate TREND detection
     with _history_lock:
         history = list(_metric_history)
-    rate_history = [h["rate"] for h in history]
-    rate_history.append(rate)  # include current reading
+    rate_history = [float(row["request_rate"]) for row in reversed(history_rows)]
+    rate_history.append(rate)  # include current live Prometheus reading
 
     recs: dict = {}
-    for strategy in STRATEGIES:
+    for strategy in strategies:
         desired, reason = choose_replicas(
-            strategy, cpu, latency, rate_history, replicas, 1, 20, 65.0, 250.0)
+            strategy, cpu, latency, rate_history, replicas, mn, mx, target_cpu, target_latency)
         recs[strategy] = {
             "recommended_replicas": desired,
             "reason": reason,
             "current": replicas,
+            "target_cpu": target_cpu,
+            "target_latency": target_latency,
+            "min_replicas": mn,
+            "max_replicas": mx,
         }
 
     # Emit scaling events when recommendations change
@@ -824,21 +1365,26 @@ def infrastructure_recommendations():
     with _advisor_lock:
         for strategy, rec in recs.items():
             desired = rec["recommended_replicas"]
-            last_desired = _last_advisor_recs.get(strategy)
+            advisor_key = f"{config['id'] if config else 'default'}:{strategy}"
+            last_desired = _last_advisor_recs.get(advisor_key)
             if last_desired is not None and desired != last_desired:
                 with db() as c:
                     c.execute(
                         "INSERT INTO scaling_events(experiment_id,timestamp,strategy,"
                         "previous_replicas,desired_replicas,reason,source) VALUES(?,?,?,?,?,?,?)",
-                        (None, now_iso(), strategy, last_desired, desired,
+                        (config["id"] if config else None, now_iso(), strategy, last_desired, desired,
                          rec["reason"], "PROMETHEUS_ADVISOR"),
                     )
                 new_events += 1
-            _last_advisor_recs[strategy] = desired
+            _last_advisor_recs[advisor_key] = desired
 
     return {
         "timestamp": now_iso(),
         "replica_source": replica_source,
+        "metric_source": "PROMETHEUS",
+        "latest_experiment": config,
+        "policy_config": {"strategies": strategies, "min_replicas": mn, "max_replicas": mx,
+                          "target_cpu": target_cpu, "target_latency": target_latency},
         "history_points": len(rate_history),
         "new_scaling_events": new_events,
         "current_metrics": {

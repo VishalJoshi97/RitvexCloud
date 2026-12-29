@@ -3,7 +3,7 @@ services:
     build: ./backend
     container_name: autoscaling-evaluation-api
     group_add:
-      - "138"
+      - "${DOCKER_GID:-138}"
     environment:
       DATA_DIR: /data
       CORS_ORIGINS: http://localhost:5173,http://localhost:4173

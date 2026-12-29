@@ -2,7 +2,7 @@
   "__inputs": [],
   "__requires": [{"type":"grafana","id":"grafana","name":"Grafana","version":"11.0.0"},{"type":"datasource","id":"prometheus","name":"Prometheus","version":"1.0.0"}],
   "annotations": {"list": [{"builtIn": 1,"datasource": {"type": "grafana","uid": "-- Grafana --"},"enable": true,"hide": true,"iconColor": "rgba(0, 211, 255, 1)","name": "Annotations & Alerts","type": "dashboard"}]},
-  "description": "AegisCloud cloud-agnostic autoscaling evaluation platform — live container metrics from Prometheus and cAdvisor",
+  "description": "RitvexCloud cloud-agnostic autoscaling evaluation platform — live container metrics from Prometheus and cAdvisor",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -163,12 +163,12 @@
   ],
   "refresh": "5s",
   "schemaVersion": 38,
-  "tags": ["autoscaling","aegis","prometheus","cadvisor"],
+  "tags": ["autoscaling","ritvexcloud","prometheus","cadvisor"],
   "templating": {"list": []},
   "time": {"from": "now-15m","to": "now"},
   "timepicker": {},
   "timezone": "browser",
-  "title": "AegisCloud · Autoscaling Metrics",
+  "title": "RitvexCloud · Autoscaling Metrics",
   "uid": "aegis-autoscaling-v1",
   "version": 1
 }
